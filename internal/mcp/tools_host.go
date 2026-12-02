@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/YujiSuzuki/hostmcp/internal/hosttools"
 )
@@ -349,7 +350,11 @@ func (s *Server) saveLargeToolOutput(name, output string, exitCode int, largeOut
 	// 出力ディレクトリパスを構築
 	dir := largeOutputDir
 	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(s.workspaceRoot, dir)
+		// Use the host tools manager's workspace root. s.workspaceRoot is set only
+		// when host commands are enabled, so it is empty by default.
+		// ホストツールマネージャーのワークスペースルートを使います。s.workspaceRootは
+		// ホストコマンドが有効な場合にしか設定されず、既定では空です。
+		dir = filepath.Join(s.hostToolsManager.WorkspaceRoot(), dir)
 	}
 
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -363,25 +368,6 @@ func (s *Server) saveLargeToolOutput(name, output string, exitCode int, largeOut
 
 	slog.Info("Large tool output saved to file", "name", name, "path", logPath, "bytes", len(output))
 
-	// Build a preview: head 20 lines + tail 20 lines
-	// プレビューを構築: 先頭20行 + 末尾20行
-	lines := strings.Split(output, "\n")
-	const previewLines = 20
-	var preview strings.Builder
-	if len(lines) <= previewLines*2 {
-		preview.WriteString(output)
-	} else {
-		for _, l := range lines[:previewLines] {
-			preview.WriteString(l)
-			preview.WriteByte('\n')
-		}
-		fmt.Fprintf(&preview, "\n... (%d lines omitted) ...\n\n", len(lines)-previewLines*2)
-		for _, l := range lines[len(lines)-previewLines:] {
-			preview.WriteString(l)
-			preview.WriteByte('\n')
-		}
-	}
-
 	// Mask host paths in the log path shown to AI
 	// AIに表示するログパスのホストパスをマスク
 	maskedPath := s.docker.GetPolicy().MaskHostPaths(logPath)
@@ -391,10 +377,85 @@ func (s *Server) saveLargeToolOutput(name, output string, exitCode int, largeOut
 			"⚠️  Output was large (%d bytes) and has been saved to a file.\n"+
 			"File: %s\n"+
 			"Use the Read or Grep tool to inspect the full output.\n\n"+
-			"--- Preview (first/last %d lines) ---\n%s",
-		name, exitCode, len(output), maskedPath, previewLines, preview.String())
+			"--- Preview (first/last %d lines, up to %d bytes each) ---\n%s",
+		name, exitCode, len(output), maskedPath, previewLines, previewMaxBytes, buildOutputPreview(output))
 
 	return content, nil
+}
+
+const (
+	// previewLines is the maximum number of lines shown from each end of a large output.
+	// previewLinesは、大きな出力の先頭と末尾からそれぞれ表示する最大行数です。
+	previewLines = 20
+
+	// previewMaxBytes is the maximum number of bytes shown from each end of a
+	// large output. A line limit alone is not enough, because a single line
+	// (e.g. minified JSON) can be as long as the whole output.
+	//
+	// previewMaxBytesは、大きな出力の先頭と末尾からそれぞれ表示する最大バイト数です。
+	// 1行（圧縮されたJSONなど）が出力全体と同じ長さになることもあるため、
+	// 行数の上限だけでは不十分です。
+	previewMaxBytes = 4096
+)
+
+// buildOutputPreview returns the beginning and the end of output, each limited
+// to previewLines lines and previewMaxBytes bytes, with a note in between that
+// says how much was omitted. Output that fits within the limits is returned as is.
+//
+// buildOutputPreviewは、出力の先頭と末尾を、それぞれpreviewLines行かつ
+// previewMaxBytesバイト以内で返し、その間に省略した量を示します。
+// 上限に収まる出力はそのまま返します。
+func buildOutputPreview(output string) string {
+	// The preview is output[:headEnd] + note + output[tailStart:].
+	// Start by showing everything, then narrow the range by lines and by bytes.
+	// プレビューは output[:headEnd] + 省略の注記 + output[tailStart:] です。
+	// 全体を表示する状態から始め、行数とバイト数で範囲を狭めます。
+	headEnd, tailStart := len(output), 0
+
+	// Limit by lines.
+	// 行数で制限します。
+	lines := strings.Split(output, "\n")
+	if len(lines) > previewLines*2 {
+		headEnd = len(strings.Join(lines[:previewLines], "\n")) + 1 // +1 for the line break / +1は改行の分
+		tailStart = len(output) - len(strings.Join(lines[len(lines)-previewLines:], "\n"))
+	}
+	omitted := fmt.Sprintf("%d lines", len(lines)-previewLines*2)
+
+	// Limit by bytes.
+	// バイト数で制限します。
+	cutByBytes := false
+	if headEnd > previewMaxBytes {
+		headEnd = previewMaxBytes
+		cutByBytes = true
+	}
+	if tailStart < len(output)-previewMaxBytes {
+		tailStart = len(output) - previewMaxBytes
+		cutByBytes = true
+	}
+
+	// The head and the tail meet or overlap, so nothing needs to be omitted.
+	// 先頭部分と末尾部分が接するか重なるため、省略は不要です。
+	if headEnd >= tailStart {
+		return output
+	}
+
+	if cutByBytes {
+		// Move the cut positions to character boundaries so that a multibyte
+		// UTF-8 character is not split in half.
+		// マルチバイトのUTF-8文字が途中で切れないよう、切る位置を文字の境界に
+		// 移動します。
+		for headEnd > 0 && !utf8.RuneStart(output[headEnd]) {
+			headEnd--
+		}
+		for tailStart < len(output) && !utf8.RuneStart(output[tailStart]) {
+			tailStart++
+		}
+		// Lines may be cut in the middle, so a byte count is used instead of a line count.
+		// 行の途中で切れることがあるため、行数ではなくバイト数で示します。
+		omitted = fmt.Sprintf("%d bytes", tailStart-headEnd)
+	}
+
+	return fmt.Sprintf("%s\n... (%s omitted) ...\n\n%s", output[:headEnd], omitted, output[tailStart:])
 }
 
 // GetHostCommandTools returns the MCP tool definitions for host command operations.

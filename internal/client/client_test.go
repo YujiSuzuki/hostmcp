@@ -433,3 +433,50 @@ func TestCallTool(t *testing.T) {
 		})
 	}
 }
+
+// Verifies that CallTool can receive responses of any size. The server sends
+// each JSON-RPC response as one single SSE "data:" line, so a large tool output
+// becomes one very long line. The sizes below straddle bufio.Scanner's default
+// 64KB line limit and the default max_output_bytes (100KB).
+//
+// CallToolが任意のサイズのレスポンスを受信できることを検証します。サーバーは
+// 各JSON-RPCレスポンスをSSEの「data:」1行として送るため、大きなツール出力は
+// 非常に長い1行になります。以下のサイズは、bufio.Scannerの既定の1行64KB上限と、
+// max_output_bytesの既定値（100KB）をまたぐように選んでいます。
+func TestCallTool_LargeResponse(t *testing.T) {
+	sizes := []int{60 * 1024, 64 * 1024, 100 * 1024, 5 * 1024 * 1024}
+
+	for _, size := range sizes {
+		t.Run(fmt.Sprintf("%d bytes", size), func(t *testing.T) {
+			want := strings.Repeat("x", size)
+			server := mockSSEServer(t, map[string]JSONRPCResponse{
+				"big_tool": {
+					JSONRPC: "2.0",
+					ID:      1,
+					Result:  &ToolResult{Content: []Content{{Type: "text", Text: want}}},
+				},
+			})
+			defer server.Close()
+
+			c := NewClient(server.URL)
+			defer c.Close()
+			if err := c.Connect(); err != nil {
+				t.Fatalf("Connect() failed: %v", err)
+			}
+
+			// Call twice to verify the connection is still usable after a large response.
+			// 大きなレスポンスの後も接続が使えることを確認するため、2回呼び出します。
+			for i := 1; i <= 2; i++ {
+				result, err := c.CallTool("big_tool", nil)
+				if err != nil {
+					t.Fatalf("call %d: CallTool() failed: %v", i, err)
+				}
+				// Compare without printing the text, which may be several megabytes.
+				// 数MBになりうるため、本文は出力せずに比較します。
+				if got := result.Content[0].Text; got != want {
+					t.Fatalf("call %d: got %d bytes, want %d identical bytes", i, len(got), len(want))
+				}
+			}
+		})
+	}
+}

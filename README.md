@@ -955,7 +955,7 @@ Exit Code: 0
 File: [HOST_PATH]/workspace/.sandbox/tmp/hostmcp-my-build-last.log
 Use the Read or Grep tool to inspect the full output.
 
---- Preview (first/last 20 lines) ---
+--- Preview (first/last 20 lines, up to 4096 bytes each) ---
 ...
 ```
 

@@ -399,11 +399,22 @@ func (c *Client) readSSEMessages() {
 	// このgoroutineが終了するときにSSE接続ボディを確実に閉じる
 	defer c.sseConn.Body.Close()
 
-	// Create a scanner to read the SSE stream line by line
-	// SSEストリームを行ごとに読み取るスキャナーを作成
-	scanner := bufio.NewScanner(c.sseConn.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
+	// Read the SSE stream line by line. The server sends each response as one
+	// single "data:" line, so a line can be as long as the whole tool output.
+	// bufio.Reader.ReadString has no line length limit, whereas bufio.Scanner
+	// fails with "token too long" once a line reaches 64KB.
+	//
+	// SSEストリームを行ごとに読み取ります。サーバーは各レスポンスを「data:」1行で
+	// 送るため、1行の長さはツール出力全体と同じ長さになりえます。
+	// bufio.Reader.ReadStringには行の長さの上限がありませんが、bufio.Scannerは
+	// 1行が64KBに達すると「token too long」で失敗します。
+	reader := bufio.NewReader(c.sseConn.Body)
+	for {
+		// ReadString may return the last line together with an error (io.EOF),
+		// so the line is processed before the error is checked.
+		// ReadStringは最後の行をエラー（io.EOF）と同時に返すことがあるため、
+		// エラーを確認する前に行を処理します。
+		line, err := reader.ReadString('\n')
 
 		// SSE data lines start with "data:" prefix
 		// SSEデータ行は「data:」プレフィックスで始まる
@@ -421,14 +432,19 @@ func (c *Client) readSSEMessages() {
 				}
 			}
 		}
-	}
 
-	// If there was a scanner error, send it to the errors channel
-	// スキャナーエラーがあった場合、errorsチャネルに送信
-	if err := scanner.Err(); err != nil {
-		select {
-		case c.errors <- err:
-		case <-c.ctx.Done():
+		if err != nil {
+			// io.EOF is the normal end of the stream. Any other read error is
+			// sent to the errors channel.
+			// io.EOFはストリームの正常な終わりです。それ以外の読み取りエラーは
+			// errorsチャネルに送信します。
+			if err != io.EOF {
+				select {
+				case c.errors <- err:
+				case <-c.ctx.Done():
+				}
+			}
+			return
 		}
 	}
 }

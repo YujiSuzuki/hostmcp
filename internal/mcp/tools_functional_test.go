@@ -12,9 +12,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
@@ -1461,6 +1463,142 @@ func TestToolRunHostTool_LargeOutput(t *testing.T) {
 	logPath := logDir + "/hostmcp-large-last.log"
 	if _, statErr := os.Stat(logPath); os.IsNotExist(statErr) {
 		t.Errorf("expected log file to be created at %s", logPath)
+	}
+}
+
+// Verifies that the preview stays small even when the output has few line
+// breaks (e.g. minified JSON). The full output must be in the saved file only;
+// returning it as the "preview" would defeat the purpose of max_output_bytes.
+//
+// 改行の少ない出力（圧縮されたJSONなど）でも、プレビューが小さく収まることを
+// 検証します。全文は保存先のファイルだけにあるべきで、それを「プレビュー」として
+// 返すとmax_output_bytesの意味がなくなります。
+func TestToolRunHostTool_LargeOutput_LongLines(t *testing.T) {
+	const outputSize = 300000
+
+	tests := []struct {
+		name   string
+		script string
+	}{
+		{
+			name:   "single ASCII line",
+			script: "head -c 300000 /dev/zero | tr '\\0' 'x'\n",
+		},
+		{
+			// Each "あ" is 3 bytes, so a byte-based cut could split a character.
+			// 「あ」は1文字3バイトなので、バイト単位で切ると文字が壊れる可能性があります。
+			name:   "single multibyte line",
+			script: "head -c 100000 /dev/zero | tr '\\0' 'x' | sed 's/x/あ/g'\n",
+		},
+		{
+			// More than 40 lines, so the head/tail branch is used, but each line is long.
+			// 40行を超えるため先頭/末尾の分岐に入りますが、各行が長いケースです。
+			name:   "many long lines",
+			script: "for i in $(seq 1 60); do head -c 5000 /dev/zero | tr '\\0' 'x'; echo; done\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			toolsDir := filepath.Join(dir, "tools")
+			logDir := filepath.Join(dir, "tmp")
+			if err := os.MkdirAll(toolsDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/bash\n# long.sh\n# Long line tool\n" + tt.script
+			if err := os.WriteFile(filepath.Join(toolsDir, "long.sh"), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+
+			htCfg := &configPkg.HostToolsConfig{
+				Enabled:           true,
+				Directories:       []string{"tools"},
+				AllowedExtensions: []string{".sh"},
+				Timeout:           30,
+				MaxOutputBytes:    102400,
+				LargeOutputDir:    logDir,
+			}
+			server := NewServer(docker.NewMockClient(createTestPolicy()), 8080,
+				WithHostToolsManager(hosttools.NewManager(htCfg, dir)))
+
+			result, err := server.toolRunHostTool(context.Background(), map[string]any{"name": "long.sh"})
+			if err != nil {
+				t.Fatalf("toolRunHostTool returned error: %v", err)
+			}
+			text := result.(map[string]any)["content"].([]map[string]any)[0]["text"].(string)
+
+			// The response must be the "saved to a file" summary and must be far
+			// smaller than the output itself.
+			// レスポンスは「ファイルに保存した」という要約であり、出力そのものより
+			// 十分に小さくなければなりません。
+			if !strings.Contains(text, "Output was large") {
+				t.Error("expected large output notice in response")
+			}
+			if len(text) > 20*1024 {
+				t.Errorf("response is %d bytes, want a short preview (<= 20KB)", len(text))
+			}
+			if !utf8.ValidString(text) {
+				t.Error("preview contains a broken UTF-8 character")
+			}
+
+			// The saved file must still contain the complete output.
+			// 保存されたファイルには、出力の全文が残っていなければなりません。
+			saved, err := os.ReadFile(filepath.Join(logDir, "hostmcp-long-last.log"))
+			if err != nil {
+				t.Fatalf("failed to read saved output: %v", err)
+			}
+			if len(saved) < outputSize {
+				t.Errorf("saved file is %d bytes, want at least %d", len(saved), outputSize)
+			}
+		})
+	}
+}
+
+// Verifies that a relative large_output_dir is resolved against the workspace
+// root even when host commands are disabled (the default). Otherwise the file
+// would be written relative to the directory the server was started in, where
+// an AI inside the sandbox may not be able to read it.
+//
+// ホストコマンドが無効（既定）の場合でも、相対パスのlarge_output_dirが
+// ワークスペースルート基準で解決されることを検証します。そうでないと、ファイルは
+// サーバーを起動したディレクトリ基準で書き込まれ、サンドボックス内のAIから
+// 読めない場所に保存される可能性があります。
+func TestToolRunHostTool_LargeOutput_RelativeDir(t *testing.T) {
+	workspace := t.TempDir()
+	// Start from a directory other than the workspace, as a real server may.
+	// 実際のサーバーと同様に、ワークスペースとは別のディレクトリから実行します。
+	t.Chdir(t.TempDir())
+
+	toolsDir := filepath.Join(workspace, "tools")
+	if err := os.MkdirAll(toolsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/bash\n# large.sh\n# Large output tool\nseq 1 1000\n"
+	if err := os.WriteFile(filepath.Join(toolsDir, "large.sh"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	htCfg := &configPkg.HostToolsConfig{
+		Enabled:           true,
+		Directories:       []string{"tools"},
+		AllowedExtensions: []string{".sh"},
+		Timeout:           30,
+		MaxOutputBytes:    1024,
+		LargeOutputDir:    ".sandbox/tmp", // the default value / 既定値
+	}
+	// WithHostCommandPolicy is intentionally not passed: host commands are disabled.
+	// ホストコマンドは無効なので、WithHostCommandPolicyは意図的に渡しません。
+	server := NewServer(docker.NewMockClient(createTestPolicy()), 8080,
+		WithHostToolsManager(hosttools.NewManager(htCfg, workspace)))
+
+	if _, err := server.toolRunHostTool(context.Background(), map[string]any{"name": "large.sh"}); err != nil {
+		t.Fatalf("toolRunHostTool returned error: %v", err)
+	}
+
+	logPath := filepath.Join(workspace, ".sandbox", "tmp", "hostmcp-large-last.log")
+	if _, err := os.Stat(logPath); err != nil {
+		t.Errorf("expected output to be saved under the workspace root: %v", err)
 	}
 }
 

@@ -57,6 +57,13 @@ func (m *Manager) Config() *config.HostToolsConfig {
 	return m.config
 }
 
+// WorkspaceRoot returns the host-side workspace root directory that host tools run in.
+// WorkspaceRootは、ホストツールの実行場所となるホスト側のワークスペースルート
+// ディレクトリを返します。
+func (m *Manager) WorkspaceRoot() string {
+	return m.workspaceRoot
+}
+
 // SetDevMode enables development mode.
 // In dev mode, staging directories are included with highest priority,
 // allowing tools under development to be tested without approval.
