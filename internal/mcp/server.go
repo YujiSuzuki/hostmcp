@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"runtime/debug"
 	"sort"
@@ -645,7 +646,7 @@ func (s *Server) runToolCall(c *client, req *JSONRPCRequest, reqNum uint64) {
 func (s *Server) processAndRespond(c *client, req *JSONRPCRequest, reqNum uint64, sendTimeout time.Duration) error {
 	// Process the request and get the result
 	// リクエストを処理して結果を取得
-	result, err := s.processRequest(c, req)
+	result, err := s.processWithProgress(c, req)
 	if err != nil {
 		return sendViaSSE(c, errorResponse(req.ID, -32603, err.Error()), sendTimeout)
 	}
@@ -665,6 +666,123 @@ func (s *Server) processAndRespond(c *client, req *JSONRPCRequest, reqNum uint64
 	}
 
 	return sendViaSSE(c, resp, sendTimeout)
+}
+
+// processWithProgress runs processRequest and, if the client asked for it, sends
+// progress notifications until processRequest returns or panics.
+//
+// processWithProgressは、processRequestを実行します。クライアントが要求している場合は、
+// processRequestが戻るかpanicするまで、進捗通知を送ります。
+func (s *Server) processWithProgress(c *client, req *JSONRPCRequest) (any, error) {
+	if token := progressToken(req); token != nil {
+		stop := startProgress(c, token)
+		defer stop()
+	}
+	return s.processRequest(c, req)
+}
+
+// progressInterval is the time between progress notifications. It has to be
+// shorter than the time a client waits without receiving any message: 300
+// seconds in Claude Code by default. Clients built on the official MCP
+// TypeScript SDK wait 60 seconds by default, and restart that timeout on
+// progress notifications only if they enable resetTimeoutOnProgress.
+//
+// progressIntervalは、進捗通知を送る間隔です。クライアントが何も受け取らずに待つ時間より
+// 短くする必要があります。Claude Codeの既定は300秒です。MCP公式のTypeScript SDKを使う
+// クライアントの既定は60秒で、resetTimeoutOnProgressを有効にしている場合だけ、進捗通知で
+// タイムアウトを数え直します。
+const progressInterval = 15 * time.Second
+
+// progressToken returns the token with which the client asked for progress
+// notifications ("_meta.progressToken" in the request parameters), or nil if it
+// did not ask. MCP allows only strings and integers as tokens.
+//
+// progressTokenは、クライアントが進捗通知を要求するために付けたトークン（リクエスト
+// パラメータの「_meta.progressToken」）を返します。要求していない場合はnilを返します。
+// MCPでトークンとして認められているのは、文字列と整数だけです。
+func progressToken(req *JSONRPCRequest) any {
+	params, _ := req.Params.(map[string]any)
+	meta, _ := params["_meta"].(map[string]any)
+	switch token := meta["progressToken"].(type) {
+	case string:
+		return token
+	case float64:
+		// encoding/json decodes every number as float64, so integers are recognized
+		// by having no fractional part.
+		// encoding/jsonは数値をすべてfloat64としてデコードするため、小数部がないことで
+		// 整数と見分けます。
+		if token == math.Trunc(token) {
+			return token
+		}
+	}
+	return nil
+}
+
+// startProgress sends a progress notification to the client every
+// progressInterval until the returned stop function is called or the client
+// disconnects. Clients that restart their timeout on progress notifications can
+// then wait for tools that run longer than that timeout.
+//
+// stop returns only after the sending goroutine has ended. MCP does not allow
+// progress notifications after the response, so stop must be called before the
+// response is sent.
+//
+// startProgressは、返されたstop関数が呼ばれるか、クライアントが切断するまで、
+// progressIntervalごとに進捗通知をクライアントに送ります。進捗通知を受け取るとタイムアウトを
+// 数え直すクライアントは、これにより、タイムアウトより長くかかるツールも待てるようになります。
+//
+// stopは、送信用のgoroutineが終了してから戻ります。MCPでは、レスポンスの後に進捗通知を
+// 送ることは認められていないため、レスポンスを送る前にstopを呼ぶ必要があります。
+func startProgress(c *client, token any) (stop func()) {
+	start := time.Now()
+	stopRequested := make(chan struct{})
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
+		ticker := time.NewTicker(progressInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-stopRequested:
+				return
+			case <-c.ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			// The progress value is the elapsed time in seconds. How much work is left
+			// is unknown, so "total" is omitted.
+			// 進捗の値は経過秒数です。残りの作業量は分からないため、「total」は省きます。
+			msg, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/progress",
+				"params": map[string]any{
+					"progressToken": token,
+					"progress":      time.Since(start).Seconds(),
+				},
+			})
+			if err != nil {
+				slog.Error("Failed to marshal progress notification", "clientID", c.id, "error", err)
+				return
+			}
+
+			// Skip this notification when the queue is full. Waiting for room would
+			// delay stop, and with it the result.
+			// キューが満杯なら、この回の通知は省きます。空きを待つとstopが遅れ、結果を送るのも
+			// 遅れるためです。
+			select {
+			case c.messages <- msg:
+			default:
+			}
+		}
+	}()
+
+	return func() {
+		close(stopRequested)
+		<-ended
+	}
 }
 
 // processRequest processes a JSON-RPC request and routes it to the appropriate handler.

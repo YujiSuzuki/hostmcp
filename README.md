@@ -912,34 +912,48 @@ A declared value above `max_tool_timeout` is clamped, not honored as-is — this
 
 HostMCP's own execution timeout (above) is independent from how long the *calling MCP client* is willing to wait for a `run_host_tool` response — the server has no way to know that on its own. If a tool's execution timeout exceeds HostMCP's global default (`host_access.host_tools.timeout`) and the client gives up waiting before the tool finishes, the tool still runs to completion on the host, but the result is never delivered — wasting the run for nothing.
 
-To avoid this, `run_host_tool` accepts an optional `client_timeout_seconds` argument: the number of seconds the calling MCP client will actually wait for this call's response (e.g. its own `MCP_TOOL_TIMEOUT` in milliseconds divided by 1000, or the `--timeout` value it would pass to `hostmcp client`). This is **only required when the tool's own effective timeout exceeds the global default** — ordinary, fast tools are unaffected and never need to declare it.
+To avoid this, `run_host_tool` accepts an optional `client_timeout_seconds` argument: the number of seconds the calling MCP client will actually wait for this call's response (see [Which Value to Pass](#which-value-to-pass) below). This is **only required when the tool's own effective timeout exceeds the global default** — ordinary, fast tools are unaffected and never need to declare it.
 
 When required and missing, or declared too low, HostMCP refuses to run the tool at all rather than executing it on the host only for the client to give up before the result arrives:
 
 ```
 this tool's execution timeout (600s) exceeds the server default (60s); pass
 client_timeout_seconds (>= 600s) so the server can confirm your MCP client
-will wait long enough — otherwise the tool would run on the host only for
-your client to give up before the result arrives. Note: client_timeout_seconds
-is a self-reported value only, it does not itself make your client wait
-longer — if calling run_host_tool directly won't actually wait 600 seconds,
-call it via `hostmcp client --timeout 600` instead (e.g. in a backgrounded
-shell call) and only pass client_timeout_seconds=600 once you are actually
-calling it that way
+will wait long enough — otherwise the tool would run on the host only for your
+client to give up before the result arrives. Note: client_timeout_seconds is a
+self-reported value only, it does not itself make your client wait longer.
+HostMCP sends progress notifications while the tool runs, so a client that
+restarts its timeout on them (e.g. Claude Code with neither MCP_TOOL_TIMEOUT
+nor a per-server timeout configured) can call run_host_tool directly with
+client_timeout_seconds=600. If your client won't actually wait 600 seconds,
+call the tool via `hostmcp client --timeout 600` instead (e.g. in a
+backgrounded shell call)
 ```
 
 ```
 declared client_timeout_seconds (120s) is shorter than this tool's actual
-execution timeout (600s); refusing to run it on the host to avoid wasting
-the run. Note: client_timeout_seconds is a self-reported value only, raising
-it here will not itself make your client wait longer — if calling
-run_host_tool directly won't actually wait 600 seconds, call it via
-`hostmcp client --timeout 600` instead (e.g. in a backgrounded shell call)
-and only pass client_timeout_seconds=600 once you are actually calling it
-that way
+execution timeout (600s); refusing to run it on the host to avoid wasting the
+run. Note: client_timeout_seconds is a self-reported value only, it does not
+itself make your client wait longer. HostMCP sends progress notifications
+while the tool runs, so a client that restarts its timeout on them (e.g.
+Claude Code with neither MCP_TOOL_TIMEOUT nor a per-server timeout configured)
+can call run_host_tool directly with client_timeout_seconds=600. If your
+client won't actually wait 600 seconds, call the tool via `hostmcp client
+--timeout 600` instead (e.g. in a backgrounded shell call)
 ```
 
-This check is a pre-flight guard only — it does not itself change how long the tool actually runs (that's still controlled by `@timeout` and `max_tool_timeout` above), and it does not detect an already-mismatched client after the fact; it simply refuses to start a run that looks likely to be abandoned. Critically, declaring `client_timeout_seconds` is a self-report, not a directive — it does not itself extend how long the calling client actually waits. A caller that declares a large value without actually switching to a call path that waits that long (e.g. `hostmcp client --timeout` in the background, instead of a direct blocking call) will pass this check and still lose the result to its own real timeout.
+This check is a pre-flight guard only — it does not itself change how long the tool actually runs (that's still controlled by `@timeout` and `max_tool_timeout` above), and it does not detect an already-mismatched client after the fact; it simply refuses to start a run that looks likely to be abandoned. Critically, declaring `client_timeout_seconds` is a self-report, not a directive — it does not itself extend how long the calling client actually waits. A caller that declares a larger value than it can actually wait will pass this check and still lose the result to its own real timeout.
+
+##### Which Value to Pass
+
+While a tool is running, HostMCP sends an MCP progress notification every 15 seconds to clients that request them (by including a `progressToken` in the call). Clients that restart their timeout on these notifications can wait for tools that run longer than that timeout.
+
+| Caller | Value to pass |
+|--------|---------------|
+| Claude Code, neither `MCP_TOOL_TIMEOUT` nor a per-server `timeout` configured | The tool's own execution timeout (`@timeout`). Without progress notifications, Claude Code aborts a call after 300 seconds |
+| Claude Code, either of them configured | The configured value in milliseconds divided by 1000. If both are configured, the per-server `timeout` (in the server's MCP settings, e.g. `.mcp.json`) takes precedence. This limit applies to the whole call, and progress notifications do not extend it |
+| `hostmcp client` | Nothing: the `--timeout` value is passed automatically |
+| Other MCP clients | The client's own limit. Whether progress notifications extend it depends on the client |
 
 #### Large Output Handling
 

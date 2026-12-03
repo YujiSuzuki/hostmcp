@@ -2617,3 +2617,240 @@ func TestRunToolCall_StopsWaitingOnDisconnect(t *testing.T) {
 		cancel()
 	})
 }
+
+// slowDockerClient takes a fixed time to list containers, standing in for a
+// long-running tool. It panics afterwards if panicAfter is set.
+//
+// slowDockerClientは、コンテナ一覧の取得に一定の時間がかかります。時間のかかるツールの
+// 代わりです。panicAfterを設定すると、その後にpanicします。
+type slowDockerClient struct {
+	docker.DockerClientInterface
+	delay      time.Duration
+	panicAfter bool
+}
+
+func newSlowDockerClient(delay time.Duration) slowDockerClient {
+	return slowDockerClient{DockerClientInterface: docker.NewMockClient(createTestPolicy()), delay: delay}
+}
+
+func (d slowDockerClient) ListContainers(context.Context) ([]docker.ContainerInfo, error) {
+	time.Sleep(d.delay)
+	if d.panicAfter {
+		panic("boom")
+	}
+	return nil, nil
+}
+
+// runSlowToolCall runs a list_containers call that takes as long as dc.delay,
+// and returns every message the client received until two minutes after that.
+// meta is the JSON of the "_meta" field; an empty string leaves the field out.
+// It must be called inside synctest.Test, which replaces the clock.
+//
+// runSlowToolCallは、dc.delayだけ時間のかかるlist_containersを実行し、その2分後までに
+// クライアントが受け取ったメッセージをすべて返します。metaは「_meta」フィールドのJSONで、
+// 空文字列ならフィールドを省きます。時計を置き換えるsynctest.Testの中で呼ぶ必要があります。
+func runSlowToolCall(t *testing.T, dc slowDockerClient, meta string) []string {
+	t.Helper()
+
+	params := `{"name":"list_containers","arguments":{}}`
+	if meta != "" {
+		params = `{"_meta":` + meta + `,"name":"list_containers","arguments":{}}`
+	}
+	var req JSONRPCRequest
+	if err := json.Unmarshal([]byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":`+params+`}`), &req); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &client{id: "test", messages: make(chan []byte, 100), ctx: ctx, cancel: cancel}
+	go NewServer(dc, 0).runToolCall(c, &req, 1)
+	time.Sleep(dc.delay + 2*time.Minute)
+
+	var got []string
+	for len(c.messages) > 0 {
+		got = append(got, string(<-c.messages))
+	}
+	return got
+}
+
+// Verifies that progress notifications are sent while a tool is running, and
+// that the result is the last message. MCP clients give up on a call after a
+// period without any message (300 seconds in Claude Code), so a long-running
+// tool would otherwise lose its result.
+//
+// ツールの実行中に進捗通知が送られ、最後のメッセージが結果であることを検証します。MCP
+// クライアントは、何も届かない時間が続くと呼び出しを打ち切るため（Claude Codeでは300秒）、
+// 通知がないと、時間のかかるツールの結果が失われます。
+func TestRunToolCall_SendsProgressWhileRunning(t *testing.T) {
+	// The token is chosen by the client and must come back unchanged. MCP allows
+	// both strings and integers.
+	// トークンはクライアントが決める値で、そのまま返す必要があります。MCPでは文字列と
+	// 整数の両方が認められています。
+	for _, token := range []string{`2`, `0`, `"abc"`} {
+		t.Run(token, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dc := newSlowDockerClient(2*progressInterval + time.Second)
+				got := runSlowToolCall(t, dc, `{"progressToken":`+token+`}`)
+				if len(got) != 3 {
+					t.Fatalf("expected 2 progress notifications and the result, got %d messages: %q", len(got), got)
+				}
+
+				last := 0.0
+				for _, msg := range got[:2] {
+					var n struct {
+						ID     any    `json:"id"`
+						Method string `json:"method"`
+						Params struct {
+							ProgressToken json.RawMessage `json:"progressToken"`
+							Progress      float64         `json:"progress"`
+						} `json:"params"`
+					}
+					if err := json.Unmarshal([]byte(msg), &n); err != nil {
+						t.Fatalf("invalid notification %s: %v", msg, err)
+					}
+					if n.Method != "notifications/progress" || n.ID != nil {
+						t.Errorf("expected a progress notification without an id, got: %s", msg)
+					}
+					if string(n.Params.ProgressToken) != token {
+						t.Errorf("progressToken = %s, want %s", n.Params.ProgressToken, token)
+					}
+					// MCP requires the progress value to increase with each notification.
+					// MCPでは、進捗の値が通知のたびに増えることが求められています。
+					if n.Params.Progress <= last {
+						t.Errorf("progress did not increase: %v after %v", n.Params.Progress, last)
+					}
+					last = n.Params.Progress
+				}
+
+				if !strings.Contains(got[2], `"id":7`) || !strings.Contains(got[2], `"result"`) {
+					t.Errorf("expected the last message to be the result, got: %s", got[2])
+				}
+			})
+		})
+	}
+}
+
+// Verifies that no progress notification is sent unless the client asked for it
+// with a valid progressToken, as MCP requires.
+//
+// クライアントが有効なprogressTokenで要求していない限り、進捗通知を送らないことを
+// 検証します。MCPの仕様で求められている動作です。
+func TestRunToolCall_NoProgressWithoutToken(t *testing.T) {
+	for _, meta := range []string{``, `{}`, `null`, `"text"`, `{"progressToken":null}`, `{"progressToken":{}}`, `{"progressToken":1.5}`} {
+		t.Run(meta, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				got := runSlowToolCall(t, newSlowDockerClient(3*progressInterval), meta)
+				if len(got) != 1 || !strings.Contains(got[0], `"result"`) {
+					t.Errorf("expected only the result, got: %q", got)
+				}
+			})
+		})
+	}
+}
+
+// Verifies that the result is the last message even when the tool finishes at
+// the very moment a progress notification is due. MCP does not allow progress
+// notifications after the response. Which of the two goroutines runs first
+// differs from run to run, so the call is repeated many times, and the number of
+// notifications is not checked.
+//
+// ツールが終わる瞬間と進捗通知を送る時刻が重なっても、最後のメッセージが結果であることを
+// 検証します。MCPでは、レスポンスの後に進捗通知を送ることは認められていません。2つの
+// goroutineのどちらが先に動くかは実行ごとに変わるため、呼び出しを何度も繰り返し、通知の数は
+// 確認しません。
+func TestRunToolCall_NoProgressAfterResult(t *testing.T) {
+	for range 3000 {
+		synctest.Test(t, func(t *testing.T) {
+			got := runSlowToolCall(t, newSlowDockerClient(2*progressInterval), `{"progressToken":2}`)
+			if len(got) == 0 || !strings.Contains(got[len(got)-1], `"result"`) {
+				t.Errorf("expected the last message to be the result, got: %q", got)
+			}
+		})
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+// Verifies that progress notifications stop when a tool panics. The error must
+// be the last message the client receives for the call.
+//
+// ツールでpanicが起きたら進捗通知が止まることを検証します。その呼び出しについて
+// クライアントが最後に受け取るメッセージは、エラーでなければなりません。
+func TestRunToolCall_ProgressStopsOnPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dc := newSlowDockerClient(progressInterval + time.Second)
+		dc.panicAfter = true
+		got := runSlowToolCall(t, dc, `{"progressToken":2}`)
+		if len(got) != 2 || !strings.Contains(got[0], "notifications/progress") || !strings.Contains(got[1], `"error"`) {
+			t.Errorf("expected one progress notification and then the error, got: %q", got)
+		}
+	})
+}
+
+// Verifies that progress notifications are skipped, not queued up, while the
+// client's message queue is full, and that the result is still delivered.
+//
+// クライアントのメッセージキューが満杯の間は、進捗通知をためずに省くことと、それでも
+// 結果が届くことを検証します。
+func TestRunToolCall_ProgressSkippedWhenQueueFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := &client{id: "test", messages: make(chan []byte, 1), ctx: ctx, cancel: cancel}
+		c.messages <- []byte("earlier message")
+
+		delay := 3*progressInterval + time.Second
+		go NewServer(newSlowDockerClient(delay), 0).runToolCall(c, &JSONRPCRequest{
+			JSONRPC: "2.0",
+			ID:      7,
+			Method:  "tools/call",
+			Params: map[string]any{
+				"_meta": map[string]any{"progressToken": "abc"},
+				"name":  "list_containers",
+			},
+		}, 1)
+
+		// Start reading only after the tool has finished.
+		// ツールが終わってから読み取りを始めます。
+		time.Sleep(delay + time.Second)
+		<-c.messages
+		synctest.Wait()
+		select {
+		case msg := <-c.messages:
+			if !strings.Contains(string(msg), `"result"`) {
+				t.Errorf("expected the result right after the earlier message, got: %s", msg)
+			}
+		default:
+			t.Error("the result was not delivered")
+		}
+	})
+}
+
+// Verifies that progress notifications stop when the client disconnects while
+// the tool is still running.
+//
+// ツールの実行中にクライアントが切断したら、進捗通知が止まることを検証します。
+func TestRunToolCall_ProgressStopsOnDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &client{id: "test", messages: make(chan []byte, 100), ctx: ctx, cancel: cancel}
+		go NewServer(newSlowDockerClient(10*progressInterval), 0).runToolCall(c, &JSONRPCRequest{
+			JSONRPC: "2.0",
+			ID:      7,
+			Method:  "tools/call",
+			Params: map[string]any{
+				"_meta": map[string]any{"progressToken": "abc"},
+				"name":  "list_containers",
+			},
+		}, 1)
+
+		time.Sleep(progressInterval + time.Second)
+		cancel()
+		time.Sleep(20 * progressInterval)
+		if n := len(c.messages); n != 1 {
+			t.Errorf("expected only the notification sent before the disconnect, got %d messages", n)
+		}
+	})
+}

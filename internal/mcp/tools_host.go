@@ -83,7 +83,7 @@ func GetHostTools() []Tool {
 					},
 					"client_timeout_seconds": {
 						Type:        "number",
-						Description: "Seconds you (the calling MCP client) will wait for this call's response — e.g. your MCP_TOOL_TIMEOUT (ms, divide by 1000) or hostmcp client --timeout value. Required only when this tool's own execution timeout exceeds the server's global default (host_access.host_tools.timeout); omit it for ordinary, fast tools. When required and too low, the server refuses to run the tool rather than executing it on the host only for you to give up waiting before the result arrives.",
+						Description: "Seconds you (the calling MCP client) will wait for this call's response. HostMCP sends progress notifications while the tool runs, so if your client restarts its timeout on them (e.g. Claude Code with neither MCP_TOOL_TIMEOUT nor a per-server timeout configured), pass this tool's own execution timeout. Otherwise pass your actual limit, e.g. MCP_TOOL_TIMEOUT (ms, divide by 1000) or the hostmcp client --timeout value. Required only when this tool's own execution timeout exceeds the server's global default (host_access.host_tools.timeout); omit it for ordinary, fast tools. When required and too low, the server refuses to run the tool rather than executing it on the host only for you to give up waiting before the result arrives.",
 					},
 				},
 				Required: []string{"name"},
@@ -254,32 +254,32 @@ func CheckClientTimeoutArgs(effective, globalDefault time.Duration, args map[str
 	effSec := int(effective.Seconds())
 	globalSec := int(globalDefault.Seconds())
 
-	// Both messages below spell out that client_timeout_seconds is a
-	// self-reported value only — declaring it does not itself make the
-	// caller's own connection wait any longer. A caller that just adds the
-	// parameter without actually being able to wait that long (e.g. still
-	// calling run_host_tool directly instead of through `hostmcp client
-	// --timeout` in the background) will pass this check and then still lose
-	// the result to its own real timeout, wasting the run anyway.
+	// Both messages below end with this note. client_timeout_seconds is a
+	// self-reported value only: a caller that just adds the parameter without
+	// actually being able to wait that long will pass this check and then still
+	// lose the result to its own real timeout, wasting the run anyway. The note
+	// therefore says which callers can wait, and what the others should do.
 	//
-	// 以下の両メッセージは、client_timeout_secondsが自己申告の値に過ぎず、
-	// これを宣言すること自体は呼び出し元自身の接続の待ち時間を延ばさない、
-	// という点を明記しています。実際にそこまで待てる手段（バックグラウンドで
-	// の`hostmcp client --timeout`経由など）に切り替えずに、ただこの
-	// パラメータを足しただけの呼び出し元は、このチェックは通過しても、
-	// 結局自分自身の本当のタイムアウトで結果を失い、実行を無駄にします。
+	// 以下の両メッセージは、この注記で終わります。client_timeout_secondsは自己申告の値に
+	// 過ぎません。実際にはそこまで待てないのに、ただこのパラメータを足しただけの呼び出し元は、
+	// このチェックは通過しても、結局自分自身の本当のタイムアウトで結果を失い、実行を無駄に
+	// します。そのため、待てるのはどの呼び出し元か、それ以外はどうすべきかを注記で伝えます。
+	note := fmt.Sprintf(
+		"Note: client_timeout_seconds is a self-reported value only, it does not itself make your client wait longer. HostMCP sends progress notifications while the tool runs, so a client that restarts its timeout on them (e.g. Claude Code with neither MCP_TOOL_TIMEOUT nor a per-server timeout configured) can call run_host_tool directly with client_timeout_seconds=%d. If your client won't actually wait %d seconds, call the tool via `hostmcp client --timeout %d` instead (e.g. in a backgrounded shell call)",
+		effSec, effSec, effSec)
+
 	raw, present := args["client_timeout_seconds"]
 	clientTimeout, validNumber := raw.(float64)
 	if !present || !validNumber || clientTimeout <= 0 {
 		return fmt.Errorf(
-			"this tool's execution timeout (%ds) exceeds the server default (%ds); pass client_timeout_seconds (>= %ds) so the server can confirm your MCP client will wait long enough — otherwise the tool would run on the host only for your client to give up before the result arrives. Note: client_timeout_seconds is a self-reported value only, it does not itself make your client wait longer — if calling run_host_tool directly won't actually wait %d seconds, call it via `hostmcp client --timeout %d` instead (e.g. in a backgrounded shell call) and only pass client_timeout_seconds=%d once you are actually calling it that way",
-			effSec, globalSec, effSec, effSec, effSec, effSec)
+			"this tool's execution timeout (%ds) exceeds the server default (%ds); pass client_timeout_seconds (>= %ds) so the server can confirm your MCP client will wait long enough — otherwise the tool would run on the host only for your client to give up before the result arrives. %s",
+			effSec, globalSec, effSec, note)
 	}
 
 	if int(clientTimeout) < effSec {
 		return fmt.Errorf(
-			"declared client_timeout_seconds (%ds) is shorter than this tool's actual execution timeout (%ds); refusing to run it on the host to avoid wasting the run. Note: client_timeout_seconds is a self-reported value only, raising it here will not itself make your client wait longer — if calling run_host_tool directly won't actually wait %d seconds, call it via `hostmcp client --timeout %d` instead (e.g. in a backgrounded shell call) and only pass client_timeout_seconds=%d once you are actually calling it that way",
-			int(clientTimeout), effSec, effSec, effSec, effSec)
+			"declared client_timeout_seconds (%ds) is shorter than this tool's actual execution timeout (%ds); refusing to run it on the host to avoid wasting the run. %s",
+			int(clientTimeout), effSec, note)
 	}
 
 	return nil

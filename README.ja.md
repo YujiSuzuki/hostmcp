@@ -912,34 +912,48 @@ package main
 
 上記のHostMCP自身の実行タイムアウトは、**呼び出し元のMCPクライアント**が`run_host_tool`のレスポンスをどれだけ待つ気があるかとは独立しており、サーバー側にはそれを知る手段がありません。ツールの実行タイムアウトがHostMCPのグローバル既定値（`host_access.host_tools.timeout`）を超えており、かつクライアントがツール完了前に待つのを諦めてしまうと、ツール自体はホスト上で最後まで実行されますが、その結果は届かず、実行が無駄になります。
 
-これを防ぐため、`run_host_tool`は任意引数`client_timeout_seconds`を受け付けます — これは呼び出し元のMCPクライアントがこの呼び出しのレスポンスを実際に何秒待つか（例えば自身の`MCP_TOOL_TIMEOUT`をミリ秒からミリ秒/1000した値、あるいは`hostmcp client`に渡す`--timeout`の値）を示すものです。これが**必須になるのは、ツールの実効タイムアウトがグローバル既定値を超える場合のみ**です — 通常の高速なツールには影響がなく、宣言する必要は一切ありません。
+これを防ぐため、`run_host_tool`は任意引数`client_timeout_seconds`を受け付けます — これは呼び出し元のMCPクライアントがこの呼び出しのレスポンスを実際に何秒待つかを示すものです（下記の「[渡す値](#渡す値)」を参照）。これが**必須になるのは、ツールの実効タイムアウトがグローバル既定値を超える場合のみ**です — 通常の高速なツールには影響がなく、宣言する必要は一切ありません。
 
 必須なのに未指定、または指定値が低すぎる場合、HostMCPはツールをホスト上で実行してクライアントが結果到着前に諦めるという事態を避けるため、そもそも実行自体を拒否します:
 
 ```
 this tool's execution timeout (600s) exceeds the server default (60s); pass
 client_timeout_seconds (>= 600s) so the server can confirm your MCP client
-will wait long enough — otherwise the tool would run on the host only for
-your client to give up before the result arrives. Note: client_timeout_seconds
-is a self-reported value only, it does not itself make your client wait
-longer — if calling run_host_tool directly won't actually wait 600 seconds,
-call it via `hostmcp client --timeout 600` instead (e.g. in a backgrounded
-shell call) and only pass client_timeout_seconds=600 once you are actually
-calling it that way
+will wait long enough — otherwise the tool would run on the host only for your
+client to give up before the result arrives. Note: client_timeout_seconds is a
+self-reported value only, it does not itself make your client wait longer.
+HostMCP sends progress notifications while the tool runs, so a client that
+restarts its timeout on them (e.g. Claude Code with neither MCP_TOOL_TIMEOUT
+nor a per-server timeout configured) can call run_host_tool directly with
+client_timeout_seconds=600. If your client won't actually wait 600 seconds,
+call the tool via `hostmcp client --timeout 600` instead (e.g. in a
+backgrounded shell call)
 ```
 
 ```
 declared client_timeout_seconds (120s) is shorter than this tool's actual
-execution timeout (600s); refusing to run it on the host to avoid wasting
-the run. Note: client_timeout_seconds is a self-reported value only, raising
-it here will not itself make your client wait longer — if calling
-run_host_tool directly won't actually wait 600 seconds, call it via
-`hostmcp client --timeout 600` instead (e.g. in a backgrounded shell call)
-and only pass client_timeout_seconds=600 once you are actually calling it
-that way
+execution timeout (600s); refusing to run it on the host to avoid wasting the
+run. Note: client_timeout_seconds is a self-reported value only, it does not
+itself make your client wait longer. HostMCP sends progress notifications
+while the tool runs, so a client that restarts its timeout on them (e.g.
+Claude Code with neither MCP_TOOL_TIMEOUT nor a per-server timeout configured)
+can call run_host_tool directly with client_timeout_seconds=600. If your
+client won't actually wait 600 seconds, call the tool via `hostmcp client
+--timeout 600` instead (e.g. in a backgrounded shell call)
 ```
 
-このチェックはあくまで事前ガードです — ツールが実際に実行される時間そのものを変更するものではなく（それは引き続き上記の`@timeout`と`max_tool_timeout`が制御します）、また既にミスマッチが起きてしまったクライアントを事後的に検知するものでもありません。単に「諦められる可能性が高い実行」を、開始する前に拒否するだけです。重要な点として、`client_timeout_seconds`の宣言はあくまで自己申告であって指示ではありません — これを宣言すること自体は、呼び出し元クライアントが実際に待つ時間を延ばしません。実際にそこまで待てる呼び出し経路（直接のブロッキング呼び出しではなく、バックグラウンドでの`hostmcp client --timeout`など）に切り替えないまま大きな値だけを宣言した呼び出し元は、このチェックは通過しても、結局自分自身の本当のタイムアウトで結果を失うことになります。
+このチェックはあくまで事前ガードです — ツールが実際に実行される時間そのものを変更するものではなく（それは引き続き上記の`@timeout`と`max_tool_timeout`が制御します）、また既にミスマッチが起きてしまったクライアントを事後的に検知するものでもありません。単に「諦められる可能性が高い実行」を、開始する前に拒否するだけです。重要な点として、`client_timeout_seconds`の宣言はあくまで自己申告であって指示ではありません — これを宣言すること自体は、呼び出し元クライアントが実際に待つ時間を延ばしません。実際に待てる時間より大きな値を宣言した呼び出し元は、このチェックは通過しても、結局自分自身の本当のタイムアウトで結果を失うことになります。
+
+##### 渡す値
+
+HostMCPは、ツールの実行中、進捗通知を要求したクライアント（呼び出しに`progressToken`を含めたクライアント）に、15秒ごとにMCPの進捗通知を送ります。進捗通知を受け取るとタイムアウトを数え直すクライアントは、そのタイムアウトより長くかかるツールも待てます。
+
+| 呼び出し元 | 渡す値 |
+|-----------|--------|
+| Claude Code（`MCP_TOOL_TIMEOUT`もサーバーごとの`timeout`も未設定） | ツール自身の実行タイムアウト（`@timeout`）。進捗通知がなければ、Claude Codeは300秒で呼び出しを打ち切ります |
+| Claude Code（どちらかを設定済み） | 設定した値（ミリ秒）を1000で割った値。両方を設定している場合は、サーバーごとの`timeout`（`.mcp.json`などのMCP設定に書く値）が優先されます。呼び出し全体の上限なので、進捗通知では延びません |
+| `hostmcp client` | 不要（`--timeout`の値が自動で渡されます） |
+| その他のMCPクライアント | そのクライアント自身の上限。進捗通知で延びるかどうかはクライアントによります |
 
 #### 大きな出力の処理
 
