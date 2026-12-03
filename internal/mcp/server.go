@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -490,6 +491,10 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 // 5. Process the request and send response via SSE
 // 6. Return HTTP 202 Accepted to acknowledge receipt
 //
+// For tools/call, steps 5 and 6 are swapped: 202 is returned first and the tool
+// runs in the background, because a tool can take longer than the client is
+// willing to wait for the POST response.
+//
 // handleMessageはMCPクライアントからのJSON-RPCメッセージを処理します。
 // メッセージはPOSTリクエストで受信され、レスポンスはSSEチャネルを通じて送信されます。
 //
@@ -500,6 +505,10 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 // 4. 初期化を強制（initialize以外のメソッドは事前の初期化が必要）
 // 5. リクエストを処理しSSE経由でレスポンスを送信
 // 6. 受信確認としてHTTP 202 Acceptedを返す
+//
+// tools/callでは5と6の順序が逆になり、先に202を返してからツールをバックグラウンドで
+// 実行します。ツールの実行時間が、クライアントがPOSTの応答を待つ時間を超えることが
+// あるためです。
 func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 	// Get session ID from query parameter to identify the client
 	// クライアントを識別するためにクエリパラメータからセッションIDを取得
@@ -564,74 +573,98 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Process the request and get the result
-	// リクエストを処理して結果を取得
-	result, err := s.processRequest(client, &req)
-	if err != nil {
-		sendErrorViaSSE(w, client, req.ID, -32603, err.Error())
+	// Tool calls are acknowledged first and run in the background. MCP clients
+	// apply a timeout to the POST itself (60 seconds by default in Claude Code),
+	// separately from the time they wait for the result on the SSE stream.
+	// The handler must return rather than just flush the 202: HTTP/1.1 clients
+	// reuse the connection, and the next request on it would wait for this handler.
+	//
+	// ツール呼び出しは先に受信確認を返し、バックグラウンドで実行します。MCP
+	// クライアントは、SSEストリームで結果を待つ時間とは別に、POST自体にタイムアウト
+	// （Claude Codeの既定は60秒）を設けているためです。202をフラッシュするだけでなく
+	// ハンドラーから戻る必要があります。HTTP/1.1クライアントは接続を再利用するため、
+	// 戻らないと、同じ接続の次のリクエストがこのハンドラーの終了を待つことになります。
+	if req.Method == "tools/call" {
+		writeAccepted(w, req.ID)
+		go s.runToolCall(client, &req, reqNum)
 		return
 	}
 
-	// Send response via SSE channel (not directly in HTTP response)
-	// SSEチャネル経由でレスポンスを送信（HTTPレスポンスに直接ではなく）
+	// Other methods finish quickly, so they are processed before acknowledging.
+	// For initialize this also guarantees that the session is already marked as
+	// initialized when the client receives the 202.
+	//
+	// それ以外のメソッドはすぐに終わるため、処理してから受信確認を返します。
+	// initializeでは、クライアントが202を受け取った時点でセッションが初期化済みに
+	// なっていることも、これによって保証されます。
+	if err := s.processAndRespond(client, &req, reqNum, postSendTimeout); err != nil {
+		sendError(w, req.ID, -32603, err.Error())
+		return
+	}
+	writeAccepted(w, req.ID)
+}
+
+// runToolCall processes a tools/call request outside the HTTP handler and sends
+// the result via SSE. The POST has already been answered by the time this runs,
+// so delivery failures can only be reported in the log.
+//
+// runToolCallは、tools/callリクエストをHTTPハンドラーの外で処理し、結果をSSE経由で
+// 送信します。実行時点でPOSTには応答済みのため、結果を届けられなかったことは
+// ログでしか知らせることができません。
+func (s *Server) runToolCall(c *client, req *JSONRPCRequest, reqNum uint64) {
+	start := time.Now()
+
+	// Recover from panics in tool handlers. net/http does this only for the
+	// goroutine of the HTTP handler; here a panic would stop the whole server.
+	// ツールハンドラーのpanicから回復します。net/httpが回復処理を行うのはHTTP
+	// ハンドラーのgoroutineだけなので、ここでのpanicはサーバー全体を止めてしまいます。
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("Panic in tool call", "id", req.ID, "clientID", c.id, "panic", r, "stack", string(debug.Stack()))
+			if err := sendViaSSE(c, errorResponse(req.ID, -32603, "Internal error: the tool call panicked (see the HostMCP server log)"), waitUntilDisconnect); err != nil {
+				slog.Warn("Failed to deliver tool result", "id", req.ID, "clientID", c.id, "error", err)
+			}
+		}
+	}()
+
+	if err := s.processAndRespond(c, req, reqNum, waitUntilDisconnect); err != nil {
+		slog.Warn("Failed to deliver tool result",
+			"id", req.ID, "clientID", c.id, "duration", time.Since(start).String(), "error", err)
+		return
+	}
+	slog.Info("Tool call finished", "id", req.ID, "clientID", c.id, "duration", time.Since(start).String())
+}
+
+// processAndRespond processes a request and sends the result, or the error it
+// produced, via SSE. The returned error is non-nil only when the response could
+// not be handed over to the client's SSE stream. See sendViaSSE for sendTimeout.
+//
+// processAndRespondは、リクエストを処理し、その結果または発生したエラーをSSE経由で
+// 送信します。エラーを返すのは、レスポンスをクライアントのSSEストリームに渡せなかった
+// 場合だけです。sendTimeoutについてはsendViaSSEを参照してください。
+func (s *Server) processAndRespond(c *client, req *JSONRPCRequest, reqNum uint64, sendTimeout time.Duration) error {
+	// Process the request and get the result
+	// リクエストを処理して結果を取得
+	result, err := s.processRequest(c, req)
+	if err != nil {
+		return sendViaSSE(c, errorResponse(req.ID, -32603, err.Error()), sendTimeout)
+	}
+
 	resp := JSONRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
 		Result:  result,
 	}
 
-	respBytes, err := json.Marshal(resp)
-	if err != nil {
-		sendErrorViaSSE(w, client, req.ID, -32603, "Failed to marshal response")
-		return
-	}
-
-	// Debug: Log response for debugging communication
-	// デバッグ: 通信デバッグ用にレスポンスをログ出力
-	slog.Debug("JSON-RPC response", "id", req.ID, "response_size", len(respBytes))
-
 	// Verbose mode: Log full response details with pretty-printed JSON
 	// JSON output is enabled for verbosity >= 1
 	// 詳細モード: 整形されたJSONで完全なレスポンス詳細をログ出力
 	// verbosity >= 1 でJSON出力が有効
 	if s.verbosity >= 1 {
-		s.logVerboseResponse(client, &resp, reqNum)
+		s.logVerboseResponse(c, &resp, reqNum)
 	}
 
-	// Send to client's SSE channel with timeout handling
-	// タイムアウト処理付きでクライアントのSSEチャネルに送信
-	select {
-	case client.messages <- respBytes:
-		// ACK to the POST request - indicate message was accepted
-		// POSTリクエストへのACK - メッセージが受け入れられたことを示す
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		if err := json.NewEncoder(w).Encode(map[string]string{"status": "accepted"}); err != nil {
-			// This POST request's own connection is gone even though the
-			// session's separate long-lived SSE connection (client.ctx) is
-			// still alive, so the "Client disconnected" case below never
-			// fires for this. Without logging this, a slow tool call that
-			// finishes successfully after the calling client already gave
-			// up on this specific request looks identical in the logs to
-			// one whose result was actually delivered.
-			// このPOSTリクエスト自身の接続は失われているが、セッションの
-			// 別の長寿命SSE接続（client.ctx）は生きているため、下の
-			// "Client disconnected"分岐はこのケースでは発火しない。これを
-			// ログに残さないと、呼び出し元クライアントがこの個別リクエストを
-			// 既に諦めた後に完了した低速なツール呼び出しが、結果が実際に
-			// 届いた場合とログ上で見分けがつかなくなる。
-			slog.Warn("Failed to write acceptance response — client's connection for this request may already be closed",
-				"id", req.ID, "error", err)
-		}
-	case <-client.ctx.Done():
-		// Client has disconnected
-		// クライアントが切断された
-		sendError(w, req.ID, -32603, "Client disconnected")
-	case <-time.After(5 * time.Second):
-		// Timeout waiting to send message
-		// メッセージ送信待ちのタイムアウト
-		sendError(w, req.ID, -32603, "Timeout sending response")
-	}
+	return sendViaSSE(c, resp, sendTimeout)
 }
 
 // processRequest processes a JSON-RPC request and routes it to the appropriate handler.
@@ -950,7 +983,19 @@ func sendError(w http.ResponseWriter, id any, code int, message string) {
 // これによりエラーが成功レスポンスと同じチャネルを通じて配信され、
 // MCPプロトコルのイベント駆動型通信モデルが維持されます。
 func sendErrorViaSSE(w http.ResponseWriter, c *client, id any, code int, message string) {
-	resp := JSONRPCResponse{
+	if err := sendViaSSE(c, errorResponse(id, code, message), postSendTimeout); err != nil {
+		// Fallback to direct HTTP response if the SSE channel is unavailable
+		// SSEチャネルが使えない場合はHTTPレスポンスに直接フォールバック
+		sendError(w, id, -32603, err.Error())
+		return
+	}
+	writeAccepted(w, id)
+}
+
+// errorResponse builds a JSON-RPC error response.
+// errorResponseはJSON-RPCエラーレスポンスを組み立てます。
+func errorResponse(id any, code int, message string) JSONRPCResponse {
+	return JSONRPCResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Error: &JSONRPCError{
@@ -958,45 +1003,99 @@ func sendErrorViaSSE(w http.ResponseWriter, c *client, id any, code int, message
 			Message: message,
 		},
 	}
+}
 
+const (
+	// postSendTimeout limits how long a response may wait for room in the
+	// client's queue while the POST request is still unanswered. After this, the
+	// failure is reported in the POST response instead.
+	//
+	// postSendTimeoutは、POSTリクエストにまだ応答していない間、レスポンスがクライアントの
+	// キューの空きを待つ時間の上限です。これを過ぎると、代わりにPOSTの応答で失敗を伝えます。
+	postSendTimeout = 5 * time.Second
+
+	// waitUntilDisconnect makes a response wait for room in the queue for as long
+	// as the client stays connected. It is used once the POST has been answered:
+	// dropping the response then would leave the client without any answer.
+	//
+	// waitUntilDisconnectを指定すると、クライアントが接続している限り、レスポンスは
+	// キューの空きを待ち続けます。POSTに応答し終えた後に使います。その段階でレスポンスを
+	// 捨てると、クライアントには何の応答も届かなくなるためです。
+	waitUntilDisconnect time.Duration = 0
+)
+
+// sendViaSSE hands a JSON-RPC response over to the client's SSE stream.
+// It returns an error when the client has disconnected, or when its queue stays
+// full for sendTimeout (waitUntilDisconnect means no time limit).
+//
+// sendViaSSEは、JSON-RPCレスポンスをクライアントのSSEストリームに渡します。
+// クライアントが切断済みの場合や、sendTimeoutの間キューが空かない場合はエラーを返します
+// （waitUntilDisconnectは時間の上限なしを意味します）。
+func sendViaSSE(c *client, resp JSONRPCResponse, sendTimeout time.Duration) error {
 	respBytes, err := json.Marshal(resp)
 	if err != nil {
-		// Fallback to direct HTTP response if marshal fails
-		// マーシャルに失敗した場合はHTTPレスポンスに直接フォールバック
-		sendError(w, id, code, message)
-		return
+		// Report the failure to the client instead of leaving it without any answer.
+		// An error response contains only strings and the request ID, so marshaling
+		// it does not fail for the same reason.
+		// クライアントに何も返さないのではなく、失敗したことを伝えます。エラーレスポンスの
+		// 中身は文字列とリクエストIDだけなので、同じ理由でマーシャルに失敗することは
+		// ありません。
+		slog.Error("Failed to marshal response", "id", resp.ID, "error", err)
+		respBytes, err = json.Marshal(errorResponse(resp.ID, -32603, "Failed to marshal response"))
+		if err != nil {
+			return fmt.Errorf("failed to marshal response: %w", err)
+		}
 	}
 
-	// Send to client's SSE channel with timeout handling
-	// タイムアウト処理付きでクライアントのSSEチャネルに送信
+	// Debug: Log response for debugging communication
+	// デバッグ: 通信デバッグ用にレスポンスをログ出力
+	slog.Debug("JSON-RPC response", "id", resp.ID, "response_size", len(respBytes))
+
+	// Check for disconnection first. The queue is buffered, so it can accept a
+	// message even after the SSE stream that reads from it has ended, and select
+	// picks at random when several cases are ready.
+	// 先に切断を確認します。キューにはバッファがあるため、読み取る側のSSEストリームが
+	// 終了した後でもメッセージを受け入れることがあり、selectは複数のcaseが準備完了の
+	// 場合にランダムに選ぶためです。
+	if c.ctx.Err() != nil {
+		return errors.New("Client disconnected")
+	}
+
+	// A nil channel is never ready, so without a limit the timeout case below never fires.
+	// nilチャネルは準備完了にならないため、上限なしの場合、下のタイムアウトのcaseは
+	// 選ばれません。
+	var timeout <-chan time.Time
+	if sendTimeout != waitUntilDisconnect {
+		timeout = time.After(sendTimeout)
+	}
+
 	select {
 	case c.messages <- respBytes:
-		// ACK to the POST request
-		// POSTリクエストへのACK
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		if err := json.NewEncoder(w).Encode(map[string]string{"status": "accepted"}); err != nil {
-			// Same gap as in handleMessage above: this POST request's own
-			// connection is gone even though the session's SSE connection
-			// (c.ctx) is still alive, so "Client disconnected" below never
-			// fires for this. Log it so a delivered error and an abandoned
-			// one aren't indistinguishable in the logs.
-			// 上のhandleMessageと同じ穴：このPOSTリクエスト自身の接続は
-			// 失われているが、セッションのSSE接続（c.ctx）は生きているため、
-			// 下の"Client disconnected"はこのケースでは発火しない。届いた
-			// エラーと放棄されたエラーがログ上で見分けられなくならないよう
-			// 記録する。
-			slog.Warn("Failed to write acceptance response — client's connection for this request may already be closed",
-				"id", id, "error", err)
-		}
+		return nil
 	case <-c.ctx.Done():
-		// Client has disconnected
-		// クライアントが切断された
-		sendError(w, id, -32603, "Client disconnected")
-	case <-time.After(5 * time.Second):
-		// Timeout waiting to send error response
-		// エラーレスポンス送信待ちのタイムアウト
-		sendError(w, id, -32603, "Timeout sending error response")
+		return errors.New("Client disconnected")
+	case <-timeout:
+		return errors.New("Timeout sending response")
+	}
+}
+
+// writeAccepted answers a POST /message request with 202 Accepted. The actual
+// JSON-RPC response travels separately, via the client's SSE stream.
+//
+// writeAcceptedは、POST /messageリクエストに202 Acceptedで応答します。実際の
+// JSON-RPCレスポンスは、クライアントのSSEストリーム経由で別に送られます。
+func writeAccepted(w http.ResponseWriter, id any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	if err := json.NewEncoder(w).Encode(map[string]string{"status": "accepted"}); err != nil {
+		// The connection of this POST request can be gone while the session's
+		// separate long-lived SSE connection is still alive. Log it, because
+		// nothing else shows that the client gave up on this request.
+		// セッションの別の長寿命SSE接続が生きていても、このPOSTリクエスト自身の接続は
+		// 失われていることがあります。クライアントがこのリクエストを諦めたことは他からは
+		// 分からないため、ログに残します。
+		slog.Warn("Failed to write acceptance response — client's connection for this request may already be closed",
+			"id", id, "error", err)
 	}
 }
 

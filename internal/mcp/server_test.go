@@ -10,17 +10,23 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/YujiSuzuki/hostmcp/internal/config"
 	"github.com/YujiSuzuki/hostmcp/internal/docker"
+	"github.com/YujiSuzuki/hostmcp/internal/hosttools"
 )
 
 // TestWithVerbosity tests that the WithVerbosity option correctly sets verbosity levels.
@@ -2290,25 +2296,14 @@ func (w *brokenResponseWriter) Write([]byte) (int, error) {
 
 func (w *brokenResponseWriter) WriteHeader(int) {}
 
-// TestHandleMessage_LogsWhenClientAlreadyDisconnected verifies that when the
-// specific POST /message request's own connection is already gone by the
-// time the (possibly long-running) tool call finishes — even though the
-// session's SSE connection is still alive, so the existing client.ctx.Done()
-// branch does not fire — handleMessage logs a warning instead of silently
-// discarding the write failure. This is the gap identified after a real
-// incident: a long-running host tool completed successfully on the server
-// (status 202 logged) while the calling MCP client had already given up,
-// and nothing in the logs distinguished "delivered" from "client was gone".
+// Verifies that a warning is logged when the 202 answer to a POST /message
+// request cannot be written because that request's own connection is already
+// gone. The session's separate SSE connection is still alive in this case, so
+// the write failure is the only sign that the client gave up on the request.
 //
-// TestHandleMessage_LogsWhenClientAlreadyDisconnectedは、POST /message
-// リクエスト自身の接続が（時間のかかるツール呼び出しの完了時点で）既に
-// 失われている場合——セッションのSSE接続自体は生きているため既存の
-// client.ctx.Done()分岐は発火しない——handleMessageが書き込み失敗を
-// 黙って捨てず警告ログを出すことを検証します。これは実際のインシデント
-// （長時間ホストツールがサーバー側では正常完了しstatus 202がログされた
-// 一方、呼び出し元のMCPクライアントは既に諦めており、ログからは
-// 「届いた」のか「クライアントが既にいなかった」のか区別できなかった）
-// から見つかったギャップです。
+// POST /messageリクエスト自身の接続が既に失われていて202の応答を書き込めない場合に、
+// 警告がログに残ることを検証します。この場合もセッションの別のSSE接続は生きているため、
+// クライアントがそのリクエストを諦めたことは、書き込みの失敗からしか分かりません。
 func TestHandleMessage_LogsWhenClientAlreadyDisconnected(t *testing.T) {
 	dockerClient := &docker.Client{}
 	server := NewServer(dockerClient, 0)
@@ -2364,3 +2359,261 @@ func TestHandleMessage_LogsWhenClientAlreadyDisconnected(t *testing.T) {
 	}
 }
 
+
+// postToolCall sends a tools/call request and returns the HTTP status code of
+// the POST response. It fails the test if the POST is not answered within 3
+// seconds, which stands in for an MCP client's per-request timeout.
+//
+// postToolCallはtools/callリクエストを送り、POSTレスポンスのHTTPステータスコードを
+// 返します。3秒以内にPOSTへの応答がない場合はテストを失敗させます。この3秒は、
+// MCPクライアントが持つリクエスト単位のタイムアウトの代わりです。
+func (h *sseTestHelper) postToolCall(id int, tool string, arguments map[string]any) int {
+	h.t.Helper()
+
+	body, err := json.Marshal(JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  "tools/call",
+		Params:  map[string]any{"name": tool, "arguments": arguments},
+	})
+	if err != nil {
+		h.t.Fatalf("Failed to marshal tools/call request: %v", err)
+	}
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	resp, err := httpClient.Post(h.ts.URL+"/message?sessionId="+h.sessionID, "application/json", bytes.NewReader(body))
+	if err != nil {
+		h.t.Fatalf("POST /message was not answered in time: %v", err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// newBlockingToolServer starts a test server with one host tool, wait.sh, which
+// keeps running until the returned release function is called.
+//
+// newBlockingToolServerは、ホストツールwait.shを1つ持つテストサーバーを起動します。
+// wait.shは、返されたrelease関数が呼ばれるまで実行を続けます。
+func newBlockingToolServer(t *testing.T) (ts *httptest.Server, release func()) {
+	t.Helper()
+
+	dir := t.TempDir()
+	toolsDir := filepath.Join(dir, "tools")
+	if err := os.MkdirAll(toolsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The tool polls for a "release" file in its working directory (the workspace
+	// root). It also stops when the tools directory is gone: when a test fails
+	// halfway, t.TempDir's cleanup can delete the release file before the tool
+	// sees it, and the tool would otherwise keep running after the test process.
+	//
+	// ツールは、作業ディレクトリ（ワークスペースルート）に「release」ファイルが
+	// できるのを待ちます。toolsディレクトリがなくなった場合も終了します。テストが
+	// 途中で失敗すると、ツールが気づく前にt.TempDirの後始末がreleaseファイルを消す
+	// ことがあり、そのままではテストプロセスの終了後もツールが動き続けるためです。
+	script := "#!/bin/bash\n# wait.sh\n# Waits for a file\nwhile [ -d tools ] && [ ! -e release ]; do sleep 0.05; done\necho tool-finished\n"
+	if err := os.WriteFile(filepath.Join(toolsDir, "wait.sh"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	htCfg := &config.HostToolsConfig{
+		Enabled:           true,
+		Directories:       []string{"tools"},
+		AllowedExtensions: []string{".sh"},
+		Timeout:           20,
+	}
+	server := NewServer(docker.NewMockClient(createTestPolicy()), 0,
+		WithHostToolsManager(hosttools.NewManager(htCfg, dir)))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sse", server.handleSSE)
+	mux.HandleFunc("POST /message", server.handleMessage)
+	ts = httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	release = func() {
+		if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0644); err != nil {
+			t.Errorf("Failed to release the tool: %v", err)
+		}
+	}
+	return ts, release
+}
+
+// Verifies that POST /message is answered with 202 while the tool is still
+// running, and that the result arrives later via SSE. MCP clients apply a
+// timeout to the POST itself (60 seconds by default in Claude Code), so a POST
+// that stays unanswered until the tool finishes makes long tool calls fail.
+//
+// ツールがまだ実行中でもPOST /messageに202が返り、結果は後からSSE経由で届くことを
+// 検証します。MCPクライアントはPOST自体にタイムアウト（Claude Codeの既定は60秒）を
+// 設けているため、ツールが終わるまでPOSTに応答しないと、時間のかかるツール呼び出しが
+// 失敗します。
+func TestHandleMessage_ToolCallAcknowledgedBeforeCompletion(t *testing.T) {
+	ts, release := newBlockingToolServer(t)
+	h := newSSETestHelper(t, ts, "test-agent")
+	defer h.close()
+	h.initialize("test-client", "1.0.0")
+	// Let the tool finish even if the test fails halfway, so that no process is left behind.
+	// テストが途中で失敗してもプロセスが残らないよう、ツールを必ず終わらせます。
+	defer release()
+
+	// The tool cannot finish before release() is called, so any answer received
+	// here was sent while the tool was still running.
+	// release()を呼ぶまでツールは終わらないため、ここで受け取る応答は必ず
+	// ツールの実行中に送られたものです。
+	if status := h.postToolCall(1, "run_host_tool", map[string]any{"name": "wait.sh"}); status != http.StatusAccepted {
+		t.Errorf("POST status = %d, want %d", status, http.StatusAccepted)
+	}
+
+	release()
+	waitForSSEResult(t, h.scanner, "tool-finished", 10*time.Second)
+}
+
+// panickingDockerClient panics when containers are listed, standing in for a
+// bug in a tool handler.
+//
+// panickingDockerClientは、コンテナ一覧の取得時にpanicします。ツールハンドラーに
+// バグがある状況の代わりです。
+type panickingDockerClient struct {
+	docker.DockerClientInterface
+}
+
+func (panickingDockerClient) ListContainers(context.Context) ([]docker.ContainerInfo, error) {
+	panic("boom")
+}
+
+// Verifies that a panic in a tool handler is reported to the client as an error
+// and does not stop the server. net/http recovers panics only in the goroutine
+// that runs the HTTP handler, so a tool running in another goroutine needs its
+// own recovery.
+//
+// ツールハンドラーでpanicが起きても、クライアントにはエラーとして伝わり、サーバーは
+// 止まらないことを検証します。net/httpがpanicから回復するのはHTTPハンドラーを実行する
+// goroutineの中だけなので、別のgoroutineで動くツールには独自の回復処理が必要です。
+func TestHandleMessage_ToolCallPanicIsReported(t *testing.T) {
+	server := NewServer(panickingDockerClient{docker.NewMockClient(createTestPolicy())}, 0)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sse", server.handleSSE)
+	mux.HandleFunc("POST /message", server.handleMessage)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	h := newSSETestHelper(t, ts, "test-agent")
+	defer h.close()
+	h.initialize("test-client", "1.0.0")
+
+	h.postToolCall(1, "list_containers", nil)
+	waitForSSEResult(t, h.scanner, `"error"`, 5*time.Second)
+
+	// The session must still be usable after the panic.
+	// panicの後も、セッションは引き続き使えなければなりません。
+	h.postToolCall(2, "unknown_tool_that_does_not_exist", nil)
+	waitForSSEResult(t, h.scanner, "unknown tool", 5*time.Second)
+}
+
+// Verifies that a warning is logged when the client's SSE connection is closed
+// while a tool is running. The POST has already been answered with 202 by then,
+// so the log is the only place that shows the result was not delivered.
+//
+// ツールの実行中にクライアントのSSE接続が閉じられた場合、警告がログに残ることを
+// 検証します。その時点でPOSTには202を返し終えているため、結果が届かなかったことが
+// 分かるのはログだけです。
+func TestHandleMessage_LogsUndeliveredToolResult(t *testing.T) {
+	ts, release := newBlockingToolServer(t)
+	h := newSSETestHelper(t, ts, "test-agent")
+	// Closing twice is harmless. Without this, a failure before the explicit
+	// close below would leave the connection open and block ts.Close forever.
+	// 2回閉じても問題ありません。これがないと、下の明示的なcloseより前に失敗した
+	// ときに接続が開いたまま残り、ts.Closeが終わらなくなります。
+	defer h.close()
+	h.initialize("test-client", "1.0.0")
+	defer release()
+
+	lc := newLogCapture(slog.LevelDebug)
+	restore := lc.install()
+	defer restore()
+
+	h.postToolCall(1, "run_host_tool", map[string]any{"name": "wait.sh"})
+
+	// Close the SSE connection and wait until the server has noticed it.
+	// SSE接続を閉じ、サーバーがそれに気づくまで待ちます。
+	h.close()
+	if !lc.WaitFor(t, "Client disconnected", 5*time.Second) {
+		t.Fatal("server did not notice the closed SSE connection")
+	}
+
+	release()
+	if !lc.WaitFor(t, "Failed to deliver tool result", 10*time.Second) {
+		t.Errorf("expected a warning about the undelivered result, got: %q", lc.String())
+	}
+}
+
+// Verifies that a tool result is still delivered when the client's message
+// queue stays full for a while. The POST has already been answered with 202, so
+// dropping the result would leave the client waiting without any answer.
+// synctest replaces the clock, so the test does not actually wait.
+//
+// クライアントのメッセージキューがしばらく満杯のままでも、ツールの結果が届くことを
+// 検証します。POSTには202を返し終えているため、結果を捨てるとクライアントは何の応答も
+// ないまま待ち続けることになります。synctestが時計を置き換えるため、実際には待ちません。
+func TestRunToolCall_WaitsForFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := NewServer(docker.NewMockClient(createTestPolicy()), 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := &client{id: "test", messages: make(chan []byte, 1), ctx: ctx, cancel: cancel}
+
+		// Fill the queue, as when the SSE stream is stalled.
+		// SSEストリームが詰まっているときのように、キューを満杯にします。
+		c.messages <- []byte("earlier message")
+
+		go server.runToolCall(c, &JSONRPCRequest{
+			JSONRPC: "2.0",
+			ID:      1,
+			Method:  "tools/call",
+			Params:  map[string]any{"name": "unknown_tool_that_does_not_exist"},
+		}, 1)
+
+		// Keep the queue full for one minute, then start reading again.
+		// 1分間キューを満杯のままにしてから、読み取りを再開します。
+		time.Sleep(time.Minute)
+		<-c.messages
+
+		select {
+		case msg := <-c.messages:
+			if !strings.Contains(string(msg), "unknown tool") {
+				t.Errorf("unexpected message: %s", msg)
+			}
+		case <-time.After(time.Minute):
+			t.Error("the tool result was dropped while the queue was full")
+		}
+	})
+}
+
+// Verifies that a tool call waiting for a full queue ends when the client
+// disconnects, so that no goroutine is left behind. synctest fails the test if
+// the goroutine is still blocked when the test function returns.
+//
+// 満杯のキューを待っているツール呼び出しが、クライアントの切断で終了し、goroutineが
+// 残らないことを検証します。テスト関数が戻った時点でgoroutineがブロックしたままなら、
+// synctestがテストを失敗させます。
+func TestRunToolCall_StopsWaitingOnDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := NewServer(docker.NewMockClient(createTestPolicy()), 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &client{id: "test", messages: make(chan []byte, 1), ctx: ctx, cancel: cancel}
+		c.messages <- []byte("earlier message")
+
+		go server.runToolCall(c, &JSONRPCRequest{
+			JSONRPC: "2.0",
+			ID:      1,
+			Method:  "tools/call",
+			Params:  map[string]any{"name": "unknown_tool_that_does_not_exist"},
+		}, 1)
+
+		// Wait until the goroutine is blocked on the full queue, then disconnect.
+		// goroutineが満杯のキューでブロックするまで待ってから、切断します。
+		synctest.Wait()
+		cancel()
+	})
+}
