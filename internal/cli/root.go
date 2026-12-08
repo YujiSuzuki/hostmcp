@@ -34,8 +34,8 @@ var (
 		Short: "HostMCP - Secure Docker container access for AI assistants",
 		Long: `HostMCP provides secure access to Docker containers for AI coding assistants
 through MCP (Model Context Protocol). It allows AI tools like Claude Code
-and Gemini Code Assist to interact with containers while maintaining
-security through whitelisting and permission controls.`,
+to interact with containers while maintaining security through whitelisting
+and permission controls.`,
 	}
 )
 

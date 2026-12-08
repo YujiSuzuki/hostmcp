@@ -4,7 +4,7 @@
 
 **AI エージェントのためのホスト OS への制御されたアクセス（MCP 経由）**
 
-HostMCP は、ホスト OS 上で動作する MCP サーバーです。AI Sandbox 内の AI アシスタント（Claude Code、Gemini Code Assist など）が、Docker コンテナ・ホストツール・ホスト OS コマンドといったホスト環境全体に、セキュリティポリシーに基づいて安全にアクセスできるようにします。
+HostMCP は、ホスト OS 上で動作する MCP サーバーです。AI Sandbox 内の AI アシスタント（Claude Code など）が、Docker コンテナ・ホストツール・ホスト OS コマンドといったホスト環境全体に、セキュリティポリシーに基づいて安全にアクセスできるようにします。
 
 HostMCP を使用する AI Sandbox テンプレートについては [ai-sandbox](https://github.com/YujiSuzuki/ai-sandbox) を参照してください。
 
@@ -53,7 +53,7 @@ HostMCP を使用する AI Sandbox テンプレートについては [ai-sandbox
 - 🔧 **ホストツール実行** — `.sandbox/host-tools/` の承認済みスクリプトを人のレビュー付きで実行
 - 💻 **ホスト OS コマンド** — ホワイトリスト登録された CLI コマンドをホスト OS 上で実行
 - 🔒 **セキュリティ第一の設計** — ホワイトリストベースのアクセス制御・出力マスキング・パスブロック
-- 🤖 **マルチ AI サポート** — Claude Code、Gemini Code Assist で動作
+- 🤖 **MCP クライアント対応** — HTTP+SSE トランスポートに対応した MCP クライアント（Claude Code など）から接続
 - 🚀 **依存関係ゼロ** — 単一バイナリ、ランタイム要件なし
 - 🌐 **クロスプラットフォーム** — Windows、macOS（Intel & Apple Silicon）、Linux
 - 📝 **監査ログ** — コンプライアンス対応のため全操作を記録可能
@@ -231,7 +231,7 @@ hostmcp serve --port 8081 --config strict.yaml
 
 ## AIアシスタントとの接続
 
-HostMCP は MCP に対応した任意の AI クライアントと連携できます。環境に合わせたパターンを選んでください。
+HostMCP は、HTTP+SSE トランスポートに対応した MCP クライアントと連携できます。環境に合わせたパターンを選んでください。
 
 ### パターン A: ai-sandbox テンプレートを使う場合
 

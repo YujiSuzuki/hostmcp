@@ -4,7 +4,7 @@
 
 **Controlled Host OS Access for AI Agents via MCP**
 
-HostMCP is an MCP server that runs on the host OS, giving AI assistants (Claude Code, Gemini Code Assist, etc.) inside an AI Sandbox controlled access to the host environment — Docker containers, host tools, and host OS commands — through configurable security policies.
+HostMCP is an MCP server that runs on the host OS, giving AI assistants (such as Claude Code) inside an AI Sandbox controlled access to the host environment — Docker containers, host tools, and host OS commands — through configurable security policies.
 
 For the AI Sandbox template that uses HostMCP, see [ai-sandbox](https://github.com/YujiSuzuki/ai-sandbox).
 
@@ -53,7 +53,7 @@ For the AI Sandbox template that uses HostMCP, see [ai-sandbox](https://github.c
 - 🔧 **Host tool execution** — Run approved scripts in `.sandbox/host-tools/` with a human approval workflow
 - 💻 **Host OS commands** — Execute whitelisted CLI commands on the host OS
 - 🔒 **Security-first design** — Whitelist-based access control, output masking, blocked paths
-- 🤖 **Multi-AI support** — Works with Claude Code, Gemini Code Assist
+- 🤖 **MCP client support** — Connect from MCP clients that support the HTTP+SSE transport, such as Claude Code
 - 🚀 **Zero dependencies** — Single binary, no runtime requirements
 - 🌐 **Cross-platform** — Windows, macOS (Intel & Apple Silicon), Linux
 - 📝 **Audit logging** — All operations can be logged for compliance
@@ -231,7 +231,7 @@ hostmcp serve --port 8081 --config strict.yaml
 
 ## Connecting AI Assistants
 
-HostMCP works with any MCP-compatible AI client. Choose the pattern that fits your setup.
+HostMCP works with MCP clients that support the HTTP+SSE transport. Choose the pattern that fits your setup.
 
 ### Pattern A: With ai-sandbox template
 
