@@ -358,7 +358,7 @@ hostmcp tools list
 
 > **Note:** If `workspace_root` was not given explicitly via `--workspace`/`--workspace-root` (i.e. it came from the `--config` file as-is), `hostmcp tools sync` first asks you to confirm the resolved workspace (`Continue with this workspace? [y/N]`) before approving anything. It defaults to **no** on empty input or EOF, so running it non-interactively (e.g. in CI) without `--workspace`/`--workspace-root` will abort rather than sync.
 
-> **Development mode:** `hostmcp serve --dev` also loads tools straight from `staging_dirs`, bypassing the `hostmcp tools sync` approval step (precedence: staging > approved > common). Convenient while iterating on a host tool locally; avoid in shared or production-like environments since it skips human review.
+> **Development mode:** `hostmcp serve --dev` also loads tools straight from `staging_dirs`, bypassing the `hostmcp tools sync` approval step (precedence: staging > approved > common). Convenient while iterating on a host tool locally; avoid in shared or production-like environments since it skips human review. Tools loaded from staging get no values from the host tool env files (see [Environment Variables for Host Tools](#environment-variables-for-host-tools)).
 
 ### Host OS Commands (Direct Docker Access)
 
@@ -974,6 +974,55 @@ Use the Read or Grep tool to inspect the full output.
 ```
 
 > **Note:** Each tool run overwrites the previous file (`hostmcp-<toolname>-last.log`), so only the most recent output is kept.
+
+#### Environment Variables for Host Tools
+
+Host tools often need secrets such as API keys. Instead of exporting them in the shell that starts `hostmcp serve` (which needs a restart for every change), write them to env files on the host OS:
+
+| File | Used by |
+|------|---------|
+| `~/.hostmcp/env/_common.env` | approved tools of every workspace |
+| `~/.hostmcp/env/<project-id>.env` | approved tools of one workspace (the same project ID as the approved tools directory) |
+
+The files are outside the workspace, so the AI's container cannot read them. They are read again **every time a host tool runs**, so a change takes effect on the next run without restarting `hostmcp serve`.
+
+Manage them with `hostmcp env` on the host OS (it refuses to run inside a container):
+
+```bash
+# Save a variable for one workspace (the value is typed without echo, or piped)
+hostmcp env set OPENAI_API_KEY --workspace /path/to/project
+printf '%s' "$KEY" | hostmcp env set OPENAI_API_KEY --workspace /path/to/project
+
+# Save a variable for every workspace
+hostmcp env set OPENAI_API_KEY --common
+
+# Show the files and the variable names (values are never shown)
+hostmcp env list --workspace /path/to/project
+
+# Remove a variable
+hostmcp env unset OPENAI_API_KEY --workspace /path/to/project
+```
+
+`env set`/`env unset`/`env list` resolve the workspace exactly like `hostmcp tools sync` (`--config` or `--workspace`, plus `--workspace-root`). When the workspace comes from the config file as is, `set` and `unset` ask for confirmation; if stdin is not a terminal (a piped value), they fail instead, so pass `--workspace` or `--workspace-root`. `--common` needs no config or workspace and cannot be combined with `--workspace`, `--workspace-root` or `--config`. `env set` is refused when host tools are disabled or `approved_dir` is not configured (legacy mode), since the values would never be passed. It also refuses an empty value, so pressing Enter alone does not overwrite an existing value (use `env unset` to remove one). You can also edit the files by hand.
+
+**Format:** one `NAME=VALUE` per line. Blank lines and lines starting with `#` are ignored, a leading `export ` is allowed, and CRLF line endings are accepted. One pair of matching quotes (`"` or `'`) around the value is removed; nothing else is interpreted (no escapes, no `${...}`, `#` inside a value is part of it). A line without `=`, an invalid name, a space before `=`, or the same name twice in one file is an error: **the tool is not run**, and the error shows only the file and line number. The same happens when a file exists but cannot be read (no permission, a directory, a dangling symbolic link, or not a regular file such as a named pipe); the error shows only the file and the reason. An error in `_common.env` therefore stops the tools of every workspace. `env set` always writes `NAME="value"`, so any one-line value reads back unchanged; it rewrites the file atomically and keeps the other lines. Two `env set` commands run at the same time are not locked: the last one to finish wins.
+
+**Precedence:** inherited environment of `hostmcp serve` < `_common.env` < `<project-id>.env`. Inherited variables such as `PATH` are kept.
+
+**Who receives the values:** only approved tools (found in the project or `_common` approved directory). Tools loaded from `staging_dirs` by `serve --dev`, tools in legacy mode, and host commands get no values from these files (they still inherit the environment of `hostmcp serve`, as before). In dev mode, a staging tool that has the same name as an approved one is the one that runs, so it gets no values.
+
+**Masking:** every value found in the files of `~/.hostmcp/env/` is replaced in host tool and host command output, whether or not it was passed.
+
+- **Files read:** those whose name contains `.env` — all projects, editor backups such as `_common.env~` or `x.env.bak`, and symbolic links to such files — except binary files (containing a NUL byte, such as vim swap files) and files over 1 MiB.
+- **What is masked:** files are read leniently, so commented-out keys such as `# OLD_KEY=...` and values pasted without a name are included. A value of 8 bytes or more is masked wherever it appears, together with its whole `NAME=VALUE` line. A line whose "value" is only `=` or empty may be a secret pasted without a name (Base64 `QWxh...==`, Base32 `JBSW...PX=`); its "name" and whole line are masked when the "name" consists of Base64/Base32 characters and the value is only `=`, or, for an empty value, when the name has no `_` and contains a lowercase letter or a digit, or has a `_` and contains both. A value shorter than 8 bytes is not masked, and neither is its line, unless the name (8 characters or more) looks like part of a pasted secret by the same rule — e.g. `abcdEFGH12=xyz`, a secret with `=` in the middle, whose whole line is masked.
+- **What stays visible:** ordinary settings with short or empty values, such as `DEBUG=true`, `PORT=8080`, `PYTHONUNBUFFERED=` or `no_proxy=`.
+- **Over-masking:** every value of 8 bytes or more is masked, even if it is not a secret — `AWS_REGION=ap-northeast-1` hides `ap-northeast-1` in any output, and the same goes for URLs such as `http://localhost:3000` or paths. Keep non-secret settings out of these files (pass them as shell environment variables or tool arguments instead), so they do not get in the way when the AI reads tool output. Also: `GO111MODULE=on` is masked, and because comment lines are included, a fragment of an ordinary comment may be masked (e.g. `600 seconds` from `# timeout=600 seconds`, or the whole `well-known-setting=on` from `# well-known-setting=on`).
+- **Missed by these rules:** with one `=` of padding (so the "value" is empty), a pasted URL-safe Base64 with `_` and no digit, upper case with `_` and digits, or upper-case Base32 with no digit (e.g. `ABCDEFGHIJKLMNO=`) — these look the same as an empty ordinary variable. Also, a secret with `=` in the middle is masked only in the `NAME=VALUE` form, not in other forms such as `declare -x NAME="VALUE"`.
+- **Replacement:** `output_masking.replacement` (default `[MASKED]`); it never includes the variable name. This masking stays on even with `output_masking.enabled: false`, and happens before a large output is saved to a file.
+
+**What this does not protect against:** the files are hidden from the container, not from code running on the host. Host tools run as your user, so unapproved tools (dev mode, legacy mode) can read the files themselves, and workspace code run by an approved tool (test scripts, compose files, Xcode build scripts, ...) can read the values it receives. A value printed in an altered form (Base64, URL-encoded, partial) is not masked, and files a tool writes into the workspace are not masked. Old values kept elsewhere (a backup whose name does not contain `.env`, a vim swap file) are not masked either. **Approval is the real boundary** — the same as when secrets are exported in the environment of `hostmcp serve`.
+
+A file that grants any permission to the group or other users is warned about once in the server log (`chmod 600` it); files created by `env set` are `0600` in a `0700` directory. If the target file is a symbolic link, `env set`/`env unset` replace the link with a regular file.
 
 ### Host Commands (host_access.host_commands)
 

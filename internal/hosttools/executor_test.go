@@ -22,7 +22,7 @@ func TestRunTool_ShellScript(t *testing.T) {
 	script := filepath.Join(dir, "hello.sh")
 	os.WriteFile(script, []byte("#!/bin/bash\n# hello.sh\n# Hello tool\necho hello world\n"), 0755)
 
-	result, err := RunTool(dir, "hello.sh", nil, 10*time.Second, "")
+	result, err := RunTool(dir, "hello.sh", nil, 10*time.Second, "", nil)
 	if err != nil {
 		t.Fatalf("RunTool error: %v", err)
 	}
@@ -45,7 +45,7 @@ func TestRunTool_WithArgs(t *testing.T) {
 	script := filepath.Join(dir, "echo-args.sh")
 	os.WriteFile(script, []byte("#!/bin/bash\n# echo-args.sh\n# Echo args\necho \"$@\"\n"), 0755)
 
-	result, err := RunTool(dir, "echo-args.sh", []string{"foo", "bar"}, 10*time.Second, "")
+	result, err := RunTool(dir, "echo-args.sh", []string{"foo", "bar"}, 10*time.Second, "", nil)
 	if err != nil {
 		t.Fatalf("RunTool error: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestRunTool_WithArgs(t *testing.T) {
 func TestRunTool_PathTraversal(t *testing.T) {
 	dir := t.TempDir()
 
-	_, err := RunTool(dir, "../etc/passwd", nil, 10*time.Second, "")
+	_, err := RunTool(dir, "../etc/passwd", nil, 10*time.Second, "", nil)
 	if err == nil {
 		t.Error("RunTool should reject path traversal")
 	}
@@ -78,7 +78,7 @@ func TestRunTool_UnsupportedExtension(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "tool.rb"), []byte("# ruby\n"), 0755)
 
-	_, err := RunTool(dir, "tool.rb", nil, 10*time.Second, "")
+	_, err := RunTool(dir, "tool.rb", nil, 10*time.Second, "", nil)
 	if err == nil {
 		t.Error("RunTool should reject unsupported extension")
 	}
@@ -94,7 +94,7 @@ func TestRunTool_Timeout(t *testing.T) {
 	script := filepath.Join(dir, "slow.sh")
 	os.WriteFile(script, []byte("#!/bin/bash\nsleep 5\n"), 0755)
 
-	_, err := RunTool(dir, "slow.sh", nil, 200*time.Millisecond, "")
+	_, err := RunTool(dir, "slow.sh", nil, 200*time.Millisecond, "", nil)
 	if err == nil {
 		t.Error("RunTool should return timeout error")
 	}
@@ -113,7 +113,7 @@ func TestRunTool_NonZeroExitCode(t *testing.T) {
 	script := filepath.Join(dir, "fail.sh")
 	os.WriteFile(script, []byte("#!/bin/bash\nexit 42\n"), 0755)
 
-	result, err := RunTool(dir, "fail.sh", nil, 10*time.Second, "")
+	result, err := RunTool(dir, "fail.sh", nil, 10*time.Second, "", nil)
 	if err != nil {
 		t.Fatalf("RunTool should not error for non-zero exit code, got: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestRunTool_WorkDir(t *testing.T) {
 	script := filepath.Join(toolDir, "pwd.sh")
 	os.WriteFile(script, []byte("#!/bin/bash\npwd\n"), 0755)
 
-	result, err := RunTool(toolDir, "pwd.sh", nil, 10*time.Second, workDir)
+	result, err := RunTool(toolDir, "pwd.sh", nil, 10*time.Second, workDir, nil)
 	if err != nil {
 		t.Fatalf("RunTool error: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestRunTool_WorkDir_Empty_FallsBackToToolDir(t *testing.T) {
 	script := filepath.Join(dir, "pwd.sh")
 	os.WriteFile(script, []byte("#!/bin/bash\npwd\n"), 0755)
 
-	result, err := RunTool(dir, "pwd.sh", nil, 10*time.Second, "")
+	result, err := RunTool(dir, "pwd.sh", nil, 10*time.Second, "", nil)
 	if err != nil {
 		t.Fatalf("RunTool error: %v", err)
 	}

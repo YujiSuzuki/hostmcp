@@ -30,7 +30,7 @@ func TestManager_Disabled(t *testing.T) {
 		t.Error("GetToolInfo should error when disabled")
 	}
 
-	_, err = m.RunTool("tool.go", nil)
+	_, _, err = m.RunTool("tool.go", nil)
 	if err == nil {
 		t.Error("RunTool should error when disabled")
 	}
@@ -148,7 +148,7 @@ func TestManager_RunTool(t *testing.T) {
 	}
 	m := NewManager(cfg, dir)
 
-	result, err := m.RunTool("greet.sh", []string{"World"})
+	result, _, err := m.RunTool("greet.sh", []string{"World"})
 	if err != nil {
 		t.Fatalf("RunTool error: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestManager_RunTool_NotFound(t *testing.T) {
 	}
 	m := NewManager(cfg, dir)
 
-	_, err := m.RunTool("nonexistent.sh", nil)
+	_, _, err := m.RunTool("nonexistent.sh", nil)
 	if err == nil {
 		t.Error("RunTool should error for nonexistent tool")
 	}
@@ -206,7 +206,7 @@ func TestManager_RunTool_UsesDeclaredTimeout(t *testing.T) {
 	}
 	m := NewManager(cfg, dir)
 
-	result, err := m.RunTool("slow.sh", nil)
+	result, _, err := m.RunTool("slow.sh", nil)
 	if err != nil {
 		t.Fatalf("RunTool error: %v", err)
 	}
@@ -242,7 +242,7 @@ func TestManager_RunTool_DeclaredTimeoutExceedsCeiling_Clamped(t *testing.T) {
 	}
 	m := NewManager(cfg, dir)
 
-	_, err := m.RunTool("greedy.sh", nil)
+	_, _, err := m.RunTool("greedy.sh", nil)
 	if err == nil {
 		t.Error("RunTool should time out when the declared timeout exceeds max_tool_timeout")
 	}
@@ -272,7 +272,7 @@ func TestManager_RunTool_NoDeclaration_UsesGlobalDefault(t *testing.T) {
 	}
 	m := NewManager(cfg, dir)
 
-	_, err := m.RunTool("plain.sh", nil)
+	_, _, err := m.RunTool("plain.sh", nil)
 	if err == nil {
 		t.Error("RunTool should time out using the global default when no @timeout is declared")
 	}
@@ -583,7 +583,7 @@ func TestManager_SecureMode_StagingNotExecuted(t *testing.T) {
 	}
 
 	// RunTool should not find staging tools
-	_, err = m.RunTool("unapproved.sh", nil)
+	_, _, err = m.RunTool("unapproved.sh", nil)
 	if err == nil {
 		t.Error("RunTool should fail for unapproved tool in staging")
 	}

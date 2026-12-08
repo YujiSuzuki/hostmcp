@@ -28,15 +28,55 @@ type Manager struct {
 	config        *config.HostToolsConfig
 	workspaceRoot string
 	devMode       bool
+
+	// env reads the env files (~/.hostmcp/env) whose values are passed to
+	// approved tools. See envfile.go.
+	// envは、承認済みのツールに値を渡す環境変数ファイル（~/.hostmcp/env）を読みます。
+	// envfile.goを参照してください。
+	env *envLoader
 }
 
-// NewManager creates a new host tools manager.
-// NewManagerは新しいホストツールマネージャーを作成します。
+// toolDir is one directory searched for tools, and whether its tools went
+// through approval (`hostmcp tools sync`). Only approved tools receive values
+// from the env files.
+// toolDirは、ツールを探すフォルダの1つと、そのツールが承認（`hostmcp tools sync`）を
+// 経たものかどうかです。環境変数ファイルの値を受け取るのは、承認済みのツールだけです。
+type toolDir struct {
+	path     string
+	approved bool
+}
+
+// NewManager creates a new host tools manager. Its env directory is
+// ~/.hostmcp/env; if the home directory cannot be resolved, no env files are
+// read.
+// NewManagerは新しいホストツールマネージャーを作成します。envフォルダは ~/.hostmcp/env
+// です。ホームフォルダが分からない場合は、環境変数ファイルを読みません。
 func NewManager(cfg *config.HostToolsConfig, workspaceRoot string) *Manager {
+	envDir, err := DefaultEnvDir()
+	if err != nil {
+		slog.Warn("Host tool env files disabled", "error", err)
+		envDir = ""
+	}
 	return &Manager{
 		config:        cfg,
 		workspaceRoot: workspaceRoot,
+		env:           newEnvLoader(envDir),
 	}
+}
+
+// SetEnvDir changes the env directory (used by tests).
+// SetEnvDirは、envフォルダを変更します（テストで使います）。
+func (m *Manager) SetEnvDir(dir string) {
+	m.env = newEnvLoader(dir)
+}
+
+// EnvDir returns the env directory, or "" if env files are disabled.
+// EnvDirは、envフォルダを返します。環境変数ファイルが無効なら""を返します。
+func (m *Manager) EnvDir() string {
+	if m.env == nil {
+		return ""
+	}
+	return m.env.dir
 }
 
 // IsEnabled returns whether host tools are enabled.
@@ -83,13 +123,15 @@ func (m *Manager) IsDevMode() bool {
 
 // toolDirs returns the directories to load tools from based on the current mode.
 // toolDirsは現在のモードに基づいてツールを読み込むディレクトリを返します。
-func (m *Manager) toolDirs() ([]string, error) {
+func (m *Manager) toolDirs() ([]toolDir, error) {
 	if !m.config.IsSecureMode() {
-		// Legacy mode: use configured directories
-		// レガシーモード: 設定されたディレクトリを使用
-		var dirs []string
+		// Legacy mode: use configured directories. There is no approval step, so
+		// none of them counts as approved.
+		// レガシーモード: 設定されたディレクトリを使用。承認の仕組みがないので、どれも
+		// 承認済みとはみなさない。
+		var dirs []toolDir
 		for _, dir := range m.config.Directories {
-			dirs = append(dirs, m.resolveDir(dir))
+			dirs = append(dirs, toolDir{path: m.resolveDir(dir)})
 		}
 		return dirs, nil
 	}
@@ -99,17 +141,18 @@ func (m *Manager) toolDirs() ([]string, error) {
 	//
 	// セキュアモード: 承認済みディレクトリ + オプションの共通ディレクトリ
 	// 開発モードではステージングディレクトリを最優先で追加
-	var dirs []string
+	var dirs []toolDir
 
-	// Dev mode: staging directories first (highest priority)
-	// 開発モード: ステージングディレクトリを最優先
+	// Dev mode: staging directories first (highest priority). Their tools have
+	// not been approved.
+	// 開発モード: ステージングディレクトリを最優先。そのツールは承認されていない。
 	if m.devMode {
 		stagingDirs := m.config.StagingDirs
 		if len(stagingDirs) == 0 {
 			stagingDirs = m.config.Directories
 		}
 		for _, dir := range stagingDirs {
-			dirs = append(dirs, m.resolveDir(dir))
+			dirs = append(dirs, toolDir{path: m.resolveDir(dir)})
 		}
 	}
 
@@ -117,14 +160,14 @@ func (m *Manager) toolDirs() ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolving approved directory: %w", err)
 	}
-	dirs = append(dirs, projectDir)
+	dirs = append(dirs, toolDir{path: projectDir, approved: true})
 
 	if m.config.Common {
 		commonDir, err := CommonApprovedDir(m.config.ApprovedDir)
 		if err != nil {
 			slog.Debug("Cannot resolve common directory", "error", err)
 		} else {
-			dirs = append(dirs, commonDir)
+			dirs = append(dirs, toolDir{path: commonDir, approved: true})
 		}
 	}
 
@@ -146,7 +189,7 @@ func (m *Manager) ListTools() ([]ToolInfo, error) {
 	var allTools []ToolInfo
 	seen := make(map[string]bool) // Deduplicate by name (project takes priority over common)
 	for _, dir := range dirs {
-		tools, err := ListTools(dir, m.config.AllowedExtensions)
+		tools, err := ListTools(dir.path, m.config.AllowedExtensions)
 		if err != nil {
 			// Skip directories that don't exist or can't be read
 			// 存在しないまたは読み取れないディレクトリはスキップ
@@ -178,7 +221,7 @@ func (m *Manager) GetToolInfo(name string) (ToolInfo, error) {
 	}
 
 	for _, dir := range dirs {
-		info, err := GetToolInfo(dir, name, m.config.AllowedExtensions)
+		info, err := GetToolInfo(dir.path, name, m.config.AllowedExtensions)
 		if err == nil {
 			return info, nil
 		}
@@ -189,16 +232,37 @@ func (m *Manager) GetToolInfo(name string) (ToolInfo, error) {
 // RunTool executes a tool by name with the given arguments.
 // It searches all configured directories for the tool.
 //
+// If the tool was found in an approved directory, the variables from the env
+// files are added to its environment, and their mask candidates are returned
+// as passedValues, so the caller can mask them in the output even if the
+// files change while the tool runs (see assignmentCandidates): each value;
+// NAME=VALUE when the value is 8 bytes or longer, when the pair is judged a
+// value pasted without a name (pastedValueName), or when there is a value and
+// the name looks like part of a pasted secret (nameLooksPasted, 8 characters
+// or more); and the name only when pastedValueName. Tools that did not go
+// through approval (dev mode staging, legacy mode) get no values from the
+// files. If an env file cannot be read or has a format error, the tool is not
+// run.
+//
 // RunToolは名前で指定されたツールを引数付きで実行します。
 // すべての設定されたディレクトリでツールを検索します。
-func (m *Manager) RunTool(name string, args []string) (*Result, error) {
+//
+// ツールが承認済みのフォルダで見つかった場合は、環境変数ファイルの変数をツールの環境に
+// 足し、そのマスクの候補をpassedValuesとして返します。ツールの実行中にファイルが
+// 変わっても、呼び出し元が出力でその値をマスクできるようにするためです
+// （assignmentCandidates参照）: 各値。値が8バイト以上のとき、名前なしで貼った値と判断
+// したとき（pastedValueName）、値があって名前が貼った秘密の値の一部に見えるとき
+// （nameLooksPasted、8文字以上）はNAME=VALUE。名前は、pastedValueNameのときだけ。承認を経ていないツール
+// （devモードのステージング、レガシーモード）には、ファイルの値を渡しません。環境変数
+// ファイルが読めないか書式に誤りがあれば、ツールは実行しません。
+func (m *Manager) RunTool(name string, args []string) (result *Result, passedValues []string, err error) {
 	if !m.IsEnabled() {
-		return nil, fmt.Errorf("host tools are disabled")
+		return nil, nil, fmt.Errorf("host tools are disabled")
 	}
 
 	dirs, err := m.toolDirs()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for _, dir := range dirs {
@@ -206,13 +270,34 @@ func (m *Manager) RunTool(name string, args []string) (*Result, error) {
 		// declared timeout (if any) via GetToolInfo.
 		// このディレクトリにツールが存在するか確認し、GetToolInfoでツール自身が
 		// 宣言するタイムアウト（あれば）も取得する。
-		info, err := GetToolInfo(dir, name, m.config.AllowedExtensions)
+		info, err := GetToolInfo(dir.path, name, m.config.AllowedExtensions)
 		if err != nil {
 			continue
 		}
-		return RunTool(dir, name, args, m.effectiveTimeout(info), m.workspaceRoot)
+
+		var env []string
+		if dir.approved {
+			vars, err := m.env.load(m.workspaceRoot)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, v := range vars {
+				env = append(env, v.Name+"="+v.Value)
+				// The same candidates as the lenient read would make for this pair
+				// (value, and NAME=VALUE or the name when they look like a pasted
+				// secret), so they stay masked even if the line is removed while the
+				// tool runs.
+				// 緩い読み込みがこの組から作るのと同じ候補（値と、貼った秘密の値に見える
+				// ときはNAME=VALUEや名前）。ツールの実行中にその行が消えても伏せられる
+				// ようにするため。
+				passedValues = append(passedValues, assignmentCandidates(v.Name, v.Value, "")...)
+			}
+		}
+
+		result, err := RunTool(dir.path, name, args, m.effectiveTimeout(info), m.workspaceRoot, env)
+		return result, passedValues, err
 	}
-	return nil, fmt.Errorf("tool not found: %s", name)
+	return nil, nil, fmt.Errorf("tool not found: %s", name)
 }
 
 // resolveTimeout computes the actual timeout to use for a tool run: its own

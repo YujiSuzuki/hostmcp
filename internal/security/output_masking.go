@@ -64,6 +64,21 @@ func NewOutputMasker(cfg *config.OutputMaskingConfig) (*OutputMasker, error) {
 	return masker, nil
 }
 
+// Replacement returns the string that replaces masked data: the configured
+// output_masking.replacement, or "[MASKED]" when it is empty. It is returned
+// even when masking is disabled, so other masking (such as the host tool env
+// file values) can use the same string.
+//
+// Replacementは、マスクしたデータを置き換える文字列を返します。設定された
+// output_masking.replacementで、空なら"[MASKED]"です。マスクが無効でも返すので、
+// ほかのマスク（ホストツールの環境変数ファイルの値など）も同じ文字列を使えます。
+func (m *OutputMasker) Replacement() string {
+	if m == nil || m.replacement == "" {
+		return "[MASKED]"
+	}
+	return m.replacement
+}
+
 // MaskOutput applies all masking patterns to the given output string.
 // Returns the masked output.
 //

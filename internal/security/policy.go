@@ -394,6 +394,15 @@ func (p *Policy) MaskLogs(output string) string {
 	return p.outputMasker.MaskLogs(output)
 }
 
+// MaskReplacement returns the string that replaces masked data (see
+// OutputMasker.Replacement). It is "[MASKED]" if no masker is initialized.
+//
+// MaskReplacementは、マスクしたデータを置き換える文字列を返します
+// （OutputMasker.Replacement参照）。マスカーが初期化されていなければ"[MASKED]"です。
+func (p *Policy) MaskReplacement() string {
+	return p.outputMasker.Replacement()
+}
+
 // MaskExec masks sensitive data in exec command output.
 // Returns the original string if masking is disabled or masker is not initialized.
 //

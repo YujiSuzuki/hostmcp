@@ -95,6 +95,14 @@ type Server struct {
 	// ホストコマンドが設定されていない場合はnilです。
 	hostCommandPolicy *security.HostCommandPolicy
 
+	// envDir overrides the host tool env directory (~/.hostmcp/env) used to
+	// mask env file values in host tool and host command output. Empty means
+	// the host tools manager's directory, or the default. Set by WithEnvDir.
+	// envDirは、ホストツールとホストコマンドの出力で環境変数ファイルの値をマスクする
+	// ときに使う、ホストツールのenvフォルダ（~/.hostmcp/env）を上書きします。空なら、
+	// ホストツールマネージャーのフォルダか既定のフォルダを使います。WithEnvDirで設定します。
+	envDir string
+
 	// workspaceRoot is the host-side workspace root directory for host commands.
 	// workspaceRootはホストコマンド用のホスト側ワークスペースルートディレクトリです。
 	workspaceRoot string
@@ -167,6 +175,16 @@ func WithVerbosity(level int) ServerOption {
 func WithHostToolsManager(manager *hosttools.Manager) ServerOption {
 	return func(s *Server) {
 		s.hostToolsManager = manager
+	}
+}
+
+// WithEnvDir sets the env directory used to mask env file values (used by
+// tests; see Server.envDir).
+// WithEnvDirは、環境変数ファイルの値のマスクに使うenvフォルダを設定します（テストで
+// 使います。Server.envDir参照）。
+func WithEnvDir(dir string) ServerOption {
+	return func(s *Server) {
+		s.envDir = dir
 	}
 }
 

@@ -161,7 +161,7 @@ func (s *Server) toolRunHostTool(ctx context.Context, args map[string]any) (any,
 	}
 
 	slog.Info("Running host tool", "name", name, "args", toolArgs, "highlight", true)
-	result, err := s.hostToolsManager.RunTool(name, toolArgs)
+	result, passedValues, err := s.hostToolsManager.RunTool(name, toolArgs)
 	if err != nil {
 		if strings.Contains(err.Error(), "execution timed out") {
 			return nil, fmt.Errorf("%w\n\n%s", err, s.timeoutHint(name))
@@ -169,9 +169,10 @@ func (s *Server) toolRunHostTool(ctx context.Context, args map[string]any) (any,
 		return nil, err
 	}
 
-	// Apply output masking and host path masking
-	// 出力マスキングとホストパスマスキングを適用
+	// Mask env file values first, then apply output masking and host path masking
+	// まず環境変数ファイルの値をマスクし、次に出力マスキングとホストパスマスキングを適用
 	output := result.String()
+	output = s.maskEnvFileValues(output, passedValues)
 	output = s.docker.GetPolicy().MaskExec(output)
 	output = s.docker.GetPolicy().MaskHostPaths(output)
 
@@ -192,6 +193,44 @@ func (s *Server) toolRunHostTool(ctx context.Context, args map[string]any) (any,
 
 	content := fmt.Sprintf("Tool: %s\nExit Code: %d\n\nOutput:\n%s", name, result.ExitCode, output)
 	return textResponse(content), nil
+}
+
+// envMaskDir returns the env directory whose files are used for masking: the
+// override from WithEnvDir, else the host tools manager's directory, else the
+// default ~/.hostmcp/env. Host commands can be enabled without host tools,
+// hence the fallback to the default.
+// envMaskDirは、マスクに使うファイルのあるenvフォルダを返します。WithEnvDirの上書きが
+// あればそれ、なければホストツールマネージャーのフォルダ、それもなければ既定の
+// ~/.hostmcp/env です。ホストツールなしでホストコマンドだけを有効にできるので、既定の
+// フォルダにも戻れるようにしています。
+func (s *Server) envMaskDir() string {
+	if s.envDir != "" {
+		return s.envDir
+	}
+	if s.hostToolsManager != nil {
+		return s.hostToolsManager.EnvDir()
+	}
+	dir, err := hosttools.DefaultEnvDir()
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+// maskEnvFileValues hides env file values in host tool or host command
+// output. The candidates are the values passed to this run (so a value is
+// still hidden if the file changes while the tool runs) plus every value in
+// every env file, read leniently (code running on the host can read any of
+// them directly). It uses the same replacement string as output masking and
+// is applied even when output masking is disabled. See hosttools.MaskEnvValues.
+// maskEnvFileValuesは、ホストツールやホストコマンドの出力で、環境変数ファイルの値を
+// 伏せます。候補は、この実行で渡した値（ツールの実行中にファイルが変わっても伏せられる
+// ように）と、すべての環境変数ファイルのすべての値（緩い読み込み。ホストで動くコードは、
+// どのファイルも直接読めるため）です。出力マスキングと同じ置き換え文字列を使い、出力
+// マスキングが無効でもかけます。hosttools.MaskEnvValuesを参照してください。
+func (s *Server) maskEnvFileValues(output string, passedValues []string) string {
+	candidates := append(append([]string{}, passedValues...), hosttools.EnvMaskCandidates(s.envMaskDir())...)
+	return hosttools.MaskEnvValues(output, candidates, s.docker.GetPolicy().MaskReplacement())
 }
 
 // checkClientTimeout refuses to run a host tool whose own execution timeout
@@ -537,9 +576,12 @@ func (s *Server) toolExecHostCommand(ctx context.Context, args map[string]any) (
 		return nil, err
 	}
 
-	// Apply output masking
-	// 出力マスキングを適用
+	// Mask env file values (none are passed to host commands, but a command
+	// could still print them), then apply output masking
+	// 環境変数ファイルの値をマスクし（ホストコマンドには値を渡さないが、コマンドが値を
+	// 出力することはありうる）、次に出力マスキングを適用
 	output := result.String()
+	output = s.maskEnvFileValues(output, nil)
 	output = s.docker.GetPolicy().MaskExec(output)
 	output = s.docker.GetPolicy().MaskHostPaths(output)
 

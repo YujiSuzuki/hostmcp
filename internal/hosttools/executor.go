@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -44,12 +45,14 @@ func (r *Result) String() string {
 //   - .py  → python3 <path> [args...]
 //
 // The working directory is set to workDir. If workDir is empty, the tool's
-// directory is used as a fallback.
+// directory is used as a fallback. extraEnv ("NAME=value" entries) is added to
+// the environment inherited from this process; see runWithTimeout.
 //
 // RunToolは指定された引数とタイムアウトでツールファイルを実行します。
 // 作業ディレクトリはworkDirに設定されます。workDirが空の場合、
-// ツールのディレクトリがフォールバックとして使用されます。
-func RunTool(dir, name string, args []string, timeout time.Duration, workDir string) (*Result, error) {
+// ツールのディレクトリがフォールバックとして使用されます。extraEnv（"NAME=value"の
+// 項目）は、このプロセスから受け継ぐ環境変数に足されます。runWithTimeoutを参照。
+func RunTool(dir, name string, args []string, timeout time.Duration, workDir string, extraEnv []string) (*Result, error) {
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
@@ -77,14 +80,16 @@ func RunTool(dir, name string, args []string, timeout time.Duration, workDir str
 	if workDir == "" {
 		workDir = dir
 	}
-	return runWithTimeout(cmdPath, cmdArgs, workDir, timeout)
+	return runWithTimeout(cmdPath, cmdArgs, workDir, timeout, extraEnv)
 }
 
 // ExecHostCommand executes a host CLI command string with the given
-// working directory and timeout.
+// working directory and timeout. Host commands never receive values from the
+// env files (~/.hostmcp/env); only the inherited environment.
 //
 // ExecHostCommandは指定された作業ディレクトリとタイムアウトで
-// ホストCLIコマンド文字列を実行します。
+// ホストCLIコマンド文字列を実行します。ホストコマンドには、環境変数ファイル
+// （~/.hostmcp/env）の値は渡さず、受け継いだ環境変数だけを渡します。
 func ExecHostCommand(command string, workspaceRoot string, timeout time.Duration) (*Result, error) {
 	args, err := parseCommandArgs(command)
 	if err != nil {
@@ -94,18 +99,30 @@ func ExecHostCommand(command string, workspaceRoot string, timeout time.Duration
 		return nil, fmt.Errorf("empty command")
 	}
 
-	return runWithTimeout(args[0], args[1:], workspaceRoot, timeout)
+	return runWithTimeout(args[0], args[1:], workspaceRoot, timeout, nil)
 }
 
 // runWithTimeout runs a command with the specified timeout and working directory.
+// When extraEnv is empty, the command inherits this process's environment as
+// is. Otherwise extraEnv is appended after it; for a name present in both,
+// os/exec uses the last entry, so extraEnv overrides the inherited value while
+// everything else (PATH, HOME, ...) is kept.
+//
 // runWithTimeoutは指定されたタイムアウトと作業ディレクトリでコマンドを実行します。
-func runWithTimeout(cmdPath string, args []string, workDir string, timeout time.Duration) (*Result, error) {
+// extraEnvが空なら、コマンドはこのプロセスの環境変数をそのまま受け継ぎます。そうで
+// なければ、受け継ぐ環境変数の後ろにextraEnvを足します。両方にある名前については、
+// os/execは最後の項目を使うので、extraEnvが受け継いだ値を上書きし、それ以外（PATH、
+// HOMEなど）はそのまま残ります。
+func runWithTimeout(cmdPath string, args []string, workDir string, timeout time.Duration, extraEnv []string) (*Result, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, cmdPath, args...)
 	if workDir != "" {
 		cmd.Dir = workDir
+	}
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
 	}
 	// WaitDelay ensures I/O goroutines are cancelled even if a grandchild process
 	// inherits stdout/stderr pipes and keeps them open after the main process is

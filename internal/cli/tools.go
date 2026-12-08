@@ -88,21 +88,10 @@ func runToolsSync(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("host_tools.approved_dir is not configured; sync requires secure mode")
 	}
 
-	workspaceRoot := cfg.HostAccess.WorkspaceRoot
-	if flagToolsWorkspace != "" {
-		workspaceRoot = flagToolsWorkspace
-	}
-	if flagToolsWorkspaceRoot != "" {
-		workspaceRoot = flagToolsWorkspaceRoot
-	}
-	if workspaceRoot == "" {
-		workspaceRoot = "."
-	}
-	absPath, err := filepath.Abs(workspaceRoot)
+	workspaceRoot, err := resolveHostToolsWorkspace(cfg, flagToolsWorkspace, flagToolsWorkspaceRoot)
 	if err != nil {
-		return fmt.Errorf("resolving workspace path: %w", err)
+		return err
 	}
-	workspaceRoot = absPath
 
 	// When --config was given directly (not derived from --workspace, and not
 	// explicitly overridden via --workspace-root), workspace_root comes from the
@@ -132,6 +121,38 @@ func runToolsSync(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// resolveHostToolsWorkspace decides the workspace root for `hostmcp tools`
+// and `hostmcp env`: the config's workspace_root, overridden by --workspace,
+// then by --workspace-root; "." if all are empty; made absolute against the
+// current directory. This matches how `hostmcp serve` resolves it, so the
+// project ID (and so the approved tools directory and the env file name) is
+// the same when run from the same directory. A relative workspace_root in the
+// config therefore depends on the current directory.
+//
+// resolveHostToolsWorkspaceは、`hostmcp tools`と`hostmcp env`のワークスペースの
+// ルートを決めます。設定のworkspace_rootを、--workspace、--workspace-rootの順で
+// 上書きし、すべて空なら"."にして、今いるフォルダを基準に絶対パスにします。
+// `hostmcp serve`の決め方と同じなので、同じフォルダで実行すれば、プロジェクトID
+// （つまり承認済みツールのフォルダと環境変数ファイルの名前）も同じになります。その
+// ため、設定のworkspace_rootが相対パスなら、結果は今いるフォルダによって変わります。
+func resolveHostToolsWorkspace(cfg *config.Config, flagWorkspace, flagWorkspaceRoot string) (string, error) {
+	workspaceRoot := cfg.HostAccess.WorkspaceRoot
+	if flagWorkspace != "" {
+		workspaceRoot = flagWorkspace
+	}
+	if flagWorkspaceRoot != "" {
+		workspaceRoot = flagWorkspaceRoot
+	}
+	if workspaceRoot == "" {
+		workspaceRoot = "."
+	}
+	absPath, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolving workspace path: %w", err)
+	}
+	return absPath, nil
 }
 
 // confirmWorkspaceRootInput is the source read by confirmWorkspaceRoot,
@@ -180,21 +201,10 @@ func runToolsList(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("host_tools is not enabled in configuration")
 	}
 
-	workspaceRoot := cfg.HostAccess.WorkspaceRoot
-	if flagToolsWorkspace != "" {
-		workspaceRoot = flagToolsWorkspace
-	}
-	if flagToolsWorkspaceRoot != "" {
-		workspaceRoot = flagToolsWorkspaceRoot
-	}
-	if workspaceRoot == "" {
-		workspaceRoot = "."
-	}
-	absPath, err := filepath.Abs(workspaceRoot)
+	workspaceRoot, err := resolveHostToolsWorkspace(cfg, flagToolsWorkspace, flagToolsWorkspaceRoot)
 	if err != nil {
-		return fmt.Errorf("resolving workspace path: %w", err)
+		return err
 	}
-	workspaceRoot = absPath
 
 	if cfg.HostAccess.HostTools.IsSecureMode() {
 		projectID := hosttools.ProjectID(workspaceRoot)
